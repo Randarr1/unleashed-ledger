@@ -1,0 +1,1811 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Show Ledger — tests</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 20px; background: #F3EFE5; color: #16140F; }
+  h1 { font-size: 20px; }
+  .pass { color: #13744A; } .fail { color: #A3463C; font-weight: 700; }
+  .note { color: #5A5446; font-style: italic; list-style: none; }
+  li { margin: 2px 0; }
+  #summary { font-size: 18px; font-weight: 700; margin: 12px 0; }
+  h2 { font-size: 15px; margin: 18px 0 4px; border-top: 1px solid #ccc; padding-top: 10px; }
+</style>
+</head>
+<body>
+<h1>Show Ledger — ledger tests</h1>
+<p>Runs against a separate <code>show-ledger-test</code> database. Your real and demo ledgers are not touched.
+Open <code>tests.html?seed=123</code> to replay the randomized test with another seed (<code>&amp;ops=1000</code> for a longer run).</p>
+<div id="summary">Running…</div>
+<div id="out"></div>
+<script type="module">
+// =====================================================================================
+// Harness
+// =====================================================================================
+const out = document.getElementById('out');
+let pass = 0, fail = 0, list = null;
+function section(name) { const h = document.createElement('h2'); h.textContent = name; out.appendChild(h); list = document.createElement('ul'); out.appendChild(list); }
+function fmt(v) { try { const s = JSON.stringify(v); return s === undefined ? String(v) : s; } catch { return String(v); } }
+function ok(cond, msg, detail) {
+  const li = document.createElement('li');
+  li.className = cond ? 'pass' : 'fail';
+  li.textContent = (cond ? '✓ ' : '✗ ') + msg + (cond || detail === undefined ? '' : '  — got ' + fmt(detail));
+  list.appendChild(li);
+  cond ? pass++ : fail++;
+  return !!cond;
+}
+const eq = (a, b, msg) => ok(Object.is(a, b) || fmt(a) === fmt(b), msg + ` (expect ${fmt(b)})`, a);
+function note(msg) { const li = document.createElement('li'); li.className = 'note'; li.textContent = 'ℹ ' + msg; list.appendChild(li); }
+
+// Modules are loaded one by one so a broken file fails its own sections, not the whole page.
+// (app.js is never loaded; sheets-more.js pulls in the other UI files but starts nothing.)
+// sheets-more.js is a UI file, loaded last and only for parseJoinText.
+const MODULES = { money: './js/money.js', ledger: './js/ledger.js', events: './js/events.js', demo: './js/demo.js', db: './js/db.js', store: './js/store.js', sheetsMore: './js/sheets-more.js' };
+const mods = {}, loadErr = {};
+for (const [k, path] of Object.entries(MODULES)) {
+  try { mods[k] = await import(path); } catch (e) { loadErr[k] = e; }
+}
+const { parseMoney, parsePercent, fmtMoney, fmtPct, centsToDecimal, centsToInput } = mods.money || {};
+const {
+  showTotals, overallTotals, showActivity, cardHistory, compFromPct, pctFromComp, compValueOf, compPctOf, profitOf,
+  toCSV, toMoneyCSV, CSV_HEADERS, MONEY_CSV_HEADERS, initials, guessPokemonQuery, guessCardNumber, matchesQuery,
+  businessSummary, drawerFor, runningByShow, personTotals, baseMovements, allMovements, showExpenses,
+} = mods.ledger || {};
+const { replay, orderEvents, legacyToEvents, LedgerError, AlreadySoldError } = mods.events || {};
+const { buildDemo, DEMO_PEOPLE } = mods.demo || {};
+const { store, deleteDatabase } = mods.store || {};
+
+const SECTIONS = [];
+const test = (name, needs, fn) => SECTIONS.push({ name, needs, fn });
+
+// =====================================================================================
+// Helpers
+// =====================================================================================
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const uid = () => crypto.randomUUID();
+const iso = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return iso(d); };
+const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const DAY = 86400e3, HOUR = 3600e3;
+const IMG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3, 127, 128, 250, 255]);
+const IMG2 = new Uint8Array([255, 216, 255, 224, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+const IMG3 = new Uint8Array([82, 73, 70, 70, 42, 42, 87, 69, 66, 80]);
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+
+/** Everything the ledger knows, as comparable JSON (maps → arrays sorted by id). */
+function stateJSON(st) {
+  const o = {};
+  for (const k of ['shows', 'cards', 'cash', 'trades', 'people']) o[k] = [...st[k].values()].sort(byId);
+  o.rejected = st.rejected.map((r) => [r.event.id, r.code]);
+  return JSON.stringify(o);
+}
+const bs = () => businessSummary(store.state);
+const stripEv = ({ _saving, ...rest }) => rest;
+const errInfo = (e) => (e ? `${e.name}${e.code ? ' [' + e.code + ']' : ''}: ${e.message}` : 'no error thrown');
+async function caught(fn) { try { await fn(); return null; } catch (e) { return e; } }
+async function freshStore() {
+  if (store.ledger) store.ledger.close();
+  await deleteDatabase('test');
+  await store.open('test');
+}
+async function reopen() { store.ledger.close(); await store.open('test'); }
+async function dbEvents() { return (await store.ledger.loadAll()).events; }
+async function bytesOf(imageId, size = 'full') {
+  const rec = await store.ledger.getImage(imageId);
+  const blob = rec && rec[size];
+  return blob ? [...new Uint8Array(await blob.arrayBuffer())] : null;
+}
+/** The action must be refused with this LedgerError code, and record nothing. */
+async function refused(fn, code, msg) {
+  const before = store.events.length;
+  const e = await caught(fn);
+  ok(!!e && e instanceof LedgerError && e.code === code, `${msg} → refused ('${code}')`, errInfo(e));
+  ok(store.events.length === before, `${msg} → nothing recorded`, store.events.length - before);
+  return e;
+}
+function checkBalanced(label) {
+  const b = bs();
+  ok(b.balanced === true, `${label}: books balance (businessSummary.balanced)`, { total: b.total, fromHistory: b.fromHistory, gap: b.total - b.fromHistory });
+  ok(b.total === b.cash + b.digital + b.inventoryCost, `${label}: total = cash + bank & apps + inventory at cost`, { total: b.total, cash: b.cash, digital: b.digital, inventoryCost: b.inventoryCost });
+}
+function parseCSV(text) {
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\r' && text[i + 1] === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; i++; }
+    else cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Hand-built events for pure replay tests.
+let evN = 0;
+function E(type, data, o = {}) {
+  evN++;
+  return { id: o.id || 'e' + String(evN).padStart(4, '0'), type, data, at: o.at ?? 1767000000000 + evN * 1000, device: o.device || 'A', author: o.author ?? null, seq: o.seq ?? null, local: o.local ?? 0 };
+}
+const showEv = (id, o) => E('show.create', { id, name: 'Show ' + id, date: '2026-03-01' }, o);
+const buyEv = (cardId, showId, cost, o) => E('card.buy', { card: { id: cardId, name: 'Card ' + cardId, buyShowId: showId, costCents: cost } }, o);
+const sellEv = (cardId, showId, price, saleId, o) => E('card.sell', { cardId, sale: { id: saleId, showId, priceCents: price } }, o);
+const rejectedOf = (st) => st.rejected.map((r) => [r.event.id, r.code]);
+
+// A first-version (v1) ledger: plain show and card records with sale + log.
+function v1Data() {
+  const T = Date.UTC(2024, 2, 2, 15, 0, 0); // Harrisburg, 2024-03-02
+  const TP = T + 14 * DAY;                  // Philly, 2024-03-16
+  return {
+    T, TP,
+    shows: [
+      { id: 'v1-p', name: 'Philly', date: '2024-03-16', createdAt: TP },        // listed out of order on purpose
+      { id: 'v1-h', name: 'Harrisburg', date: '2024-03-02', createdAt: T },
+    ],
+    cards: [
+      { id: 'v1-allen', name: '2021 Prizm Josh Allen Silver PSA 10', notes: 'cross-show', buyShowId: 'v1-h', buyAt: T + HOUR, costCents: 80000,
+        compSource: 'pct', compCents: null, compPct: 80, photoId: 'v1-img', refImage: null,
+        sale: { showId: 'v1-p', at: TP + 2 * HOUR, priceCents: 105000, feesCents: 2000, shippingCents: 0 },
+        log: [{ at: T + HOUR, type: 'buy', text: '' }, { at: TP + 2 * HOUR, type: 'sell', text: 'Sold at Philly for $1,050' }],
+        createdAt: T + HOUR, updatedAt: TP + 2 * HOUR },
+      { id: 'v1-luka', name: '2018 Prizm Luka Doncic RC', notes: '', buyShowId: 'v1-h', buyAt: T + 2 * HOUR, costCents: 50000,
+        compSource: null, compCents: null, compPct: null, photoId: null, refImage: null, sale: null,
+        log: [{ at: T + 2 * HOUR, type: 'buy', text: '' }, { at: T + 3 * HOUR, type: 'sell', text: 'Sold at Harrisburg for $420' },
+          { at: T + 4 * HOUR, type: 'undo-sale', text: 'Sale undone (was $420 at Harrisburg, $5 costs)' }],
+        createdAt: T + 2 * HOUR, updatedAt: T + 4 * HOUR },
+      { id: 'v1-mahomes', name: '2017 Prizm Patrick Mahomes RC PSA 9', notes: '', buyShowId: 'v1-p', buyAt: TP + HOUR, costCents: 30000,
+        compSource: 'comp', compCents: 40000, compPct: null, photoId: null,
+        refImage: { imageId: null, url: 'https://example.com/m.jpg', source: 'Google', label: 'Mahomes', confirmedAt: TP }, sale: null,
+        log: [{ at: TP + HOUR, type: 'buy', text: '' }, { at: TP + 1.5 * HOUR, type: 'edit', text: 'Purchase price corrected $320 → $300' }],
+        createdAt: TP + HOUR, updatedAt: TP + 1.5 * HOUR },
+      { id: 'v1-resold', name: 'Pokémon Charizard', notes: '', buyShowId: 'v1-h', buyAt: T + 5 * HOUR, costCents: 10000,
+        compSource: null, compCents: null, compPct: null, photoId: null, refImage: null,
+        sale: { showId: 'v1-p', at: TP + 4 * HOUR, priceCents: 20000, feesCents: 0, shippingCents: 300 },
+        log: [{ at: T + 5 * HOUR, type: 'buy', text: '' }, { at: T + 6 * HOUR, type: 'sell', text: 'Sold at Harrisburg for $150' },
+          { at: T + 7 * HOUR, type: 'undo-sale', text: 'Sale undone (was $150 at Harrisburg)' }, { at: TP + 4 * HOUR, type: 'sell', text: 'Sold at Philly for $200' }],
+        createdAt: T + 5 * HOUR, updatedAt: TP + 4 * HOUR },
+    ],
+  };
+}
+
+/** A ledger with a bit of everything (used by persistence and backup). */
+async function buildRich() {
+  const alex = await store.addPerson('Alex');
+  const jordan = await store.addPerson('Jordan');
+  await store.setMyPerson(alex);
+  const H = await store.createShow({ name: 'Harrisburg', date: '2026-03-01', cashBroughtCents: 1000000 });
+  const P = await store.createShow({ name: 'Philly', date: '2026-03-15', cashBroughtCents: 400000 });
+  await store.addCash({ kind: 'in', amountCents: 1500000, account: 'cash', date: '2026-02-20', note: 'Opening', personId: alex });
+  await store.addCash({ kind: 'expense', amountCents: 10000, account: 'cash', date: '2026-03-01', showId: H.id, note: 'Table fee' });
+  const a = uid(), b = uid(), c = uid(), d = uid(), r = uid();
+  await store.buyCard({ id: a, name: 'Josh Allen', buyShowId: H.id, costCents: 80000, compSource: 'pct', compPct: 80, boughtBy: alex,
+    photo: { full: new Blob([IMG], { type: 'image/png' }), thumb: new Blob([IMG2], { type: 'image/jpeg' }) } });
+  await store.buyCard({ id: b, name: 'Elly De La Cruz', buyShowId: H.id, costCents: 14000, compSource: 'comp', compCents: 19000, boughtBy: jordan, payment: 'digital',
+    ref: { full: new Blob([IMG3], { type: 'image/webp' }), url: 'https://example.com/elly.jpg', source: 'TCGdex', label: 'Elly #1' } });
+  await store.buyCard({ id: c, name: 'Charizard', buyShowId: H.id, costCents: 62000 });
+  await store.countDrawer(H.id, 848000, '');
+  await store.sellCard(a, { showId: P.id, priceCents: 105000, feesCents: 2000, soldBy: jordan });
+  await store.makeTrade({ id: uid(), showId: P.id, payment: 'cash', gives: [{ cardId: c, valueCents: 70000 }], gets: [{ draft: { id: r, name: 'Traded-in Mahomes' }, valueCents: 65000 }] });
+  await store.buyCard({ id: d, name: 'Luka', buyShowId: P.id, costCents: 50000 });
+  await store.sellCard(d, { showId: P.id, priceCents: 42000, shippingCents: 500 });
+  await store.undoSale(d);
+  await store.countDrawer(P.id, 450000, 'end of day');
+  return { alex, jordan, H, P, a, b, c, d, r };
+}
+
+// =====================================================================================
+// 0. Modules
+// =====================================================================================
+test('Modules load', [], async () => {
+  for (const k of Object.keys(MODULES)) ok(!!mods[k], `${MODULES[k]} loads`, loadErr[k] ? String(loadErr[k]) : undefined);
+  if (mods.db && mods.events) {
+    ok(mods.db.AlreadySoldError === mods.events.AlreadySoldError && mods.db.LedgerError === mods.events.LedgerError, 'db.js re-exports the same AlreadySoldError / LedgerError as events.js');
+  }
+});
+
+// =====================================================================================
+// Pure helpers (kept from the first suite)
+// =====================================================================================
+test('Money parsing and formatting', ['money'], async () => {
+  eq(parseMoney('800'), 80000, 'parse 800');
+  eq(parseMoney('$1,050.50'), 105050, 'parse $1,050.50');
+  eq(parseMoney('1050.5'), 105050, 'parse 1050.5');
+  eq(parseMoney(' 0 '), 0, 'parse 0');
+  eq(parseMoney(''), null, 'empty is null');
+  ok(Number.isNaN(parseMoney('abc')), 'letters are invalid');
+  ok(Number.isNaN(parseMoney('1.234')), 'three decimals are invalid');
+  ok(Number.isNaN(parseMoney('-5')), 'negative is invalid');
+  eq(parseMoney('0.07'), 7, 'cents are exact (no float drift)');
+  eq(parseMoney('19.99') + parseMoney('0.01'), 2000, '19.99 + 0.01 = 20.00 exactly');
+  eq(parsePercent('80%'), 80, 'parse 80%');
+  eq(fmtMoney(105000), '$1,050', 'format $1,050');
+  eq(fmtMoney(105050), '$1,050.50', 'format $1,050.50');
+  eq(fmtMoney(23000, { sign: true }), '+$230', 'gain gets a plus sign');
+  eq(fmtMoney(-8500, { sign: true }), '−$85', 'loss gets a minus sign');
+  eq(fmtMoney(0, { sign: true }), '$0', 'zero has no sign');
+  eq(centsToDecimal(-8500), '-85.00', 'CSV decimal for a loss');
+  eq(centsToInput(105050), '1050.50', 'input prefill keeps cents');
+});
+
+test('Comp math', ['ledger', 'money'], async () => {
+  eq(compFromPct(80000, 80), 100000, '$800 at 80% → implied comp $1,000');
+  eq(pctFromComp(80000, 100000), 80, '$800 of a $1,000 comp → 80%');
+  eq(fmtPct(pctFromComp(80000, 100000)), '80%', 'shows "80%"');
+  eq(compFromPct(0, 80), null, 'no implied comp from a $0 price');
+  eq(compFromPct(80000, 0), null, 'no implied comp from 0%');
+  eq(pctFromComp(80000, 0), null, 'no % from a $0 comp');
+  eq(fmtPct(pctFromComp(10000, 30000)), '33.3%', '1/3 rounds to 33.3%');
+});
+
+test('Helpers', ['ledger'], async () => {
+  eq(initials('2021 Panini Prizm Josh Allen Silver PSA 10'), 'JA', 'initials skip year, brand, parallel, grade');
+  eq(initials('1999 Pokémon Base Set Charizard Holo #4/102 PSA 7'), 'C', 'single-name Pokémon');
+  eq(guessPokemonQuery('1999 Pokémon Base Set Charizard Holo #4/102 PSA 7'), 'Charizard', 'Pokémon search query');
+  eq(guessCardNumber('Pokémon 151 Charizard ex #199/165 SIR PSA 10'), '199', 'card number from #199/165');
+  ok(matchesQuery({ name: '2021 Prizm Josh Allen Silver PSA 10', notes: '' }, 'allen psa'), 'search matches words in any order');
+  ok(matchesQuery({ name: 'Pokémon Charizard', notes: '' }, 'pokemon'), 'search ignores accents');
+});
+
+// =====================================================================================
+// 1. The owner's scenarios, through the store
+// =====================================================================================
+const ctx = {};
+function snapshotTotals() {
+  const { hbg, phl } = ctx;
+  return JSON.stringify({
+    H: showTotals(store.cards, hbg.id), P: showTotals(store.cards, phl.id), O: overallTotals(store.cards), B: bs(),
+    dH: drawerFor(store.state, hbg.id), dP: drawerFor(store.state, phl.id),
+    people: [...personTotals(store.state).values()], rows: runningByShow(store.state).map((r) => [r.show.id, r.totalAfter, r.profitSoFar]),
+  });
+}
+
+test('1a. Cross-show sale: bought at Harrisburg for $800, sold at Philly for $1,050 − $20 fees', ['store', 'ledger', 'events'], async () => {
+  await freshStore();
+  const hbg = await store.createShow({ name: 'Harrisburg', date: daysAgo(14) });
+  const phl = await store.createShow({ name: 'Philly', date: daysAgo(0) });
+  Object.assign(ctx, { hbg, phl });
+  ok(!!hbg && !!phl && hbg.id !== phl.id, 'two shows created');
+  const allenId = uid(); ctx.allenId = allenId;
+  const r = await store.buyCard({ id: allenId, name: '2021 Prizm Josh Allen Silver PSA 10', buyShowId: hbg.id, costCents: 80000, compSource: 'pct', compPct: 80, notes: '' });
+  eq(r.duplicate, false, 'purchase saved (not a duplicate)');
+  let allen = store.cardsById.get(allenId);
+  eq(allen.costCents, 80000, 'cost stored as 80000 cents');
+  eq(compValueOf(allen), 100000, 'paid 80% of comp → implied comp $1,000');
+  eq(fmtPct(compPctOf(allen)), '80%', 'shown as 80% of comp');
+  eq(showTotals(store.cards, hbg.id).spent, 80000, 'Harrisburg spent $800 right after buying');
+  await sleep(5);
+  await store.sellCard(allenId, { showId: phl.id, priceCents: 105000, feesCents: 2000, shippingCents: 0 });
+  allen = store.cardsById.get(allenId);
+  eq(allen.buyShowId, hbg.id, 'card still records Harrisburg as its purchase show');
+  eq(allen.sale && allen.sale.showId, phl.id, 'card.sale.showId = Philly');
+  const H = showTotals(store.cards, hbg.id), P = showTotals(store.cards, phl.id);
+  eq([H.spent, H.sales, H.profit, H.bought, H.sold], [80000, 0, 0, 1, 0], 'Harrisburg: spent $800, no sales, no profit');
+  eq([P.spent, P.sales, P.profit, P.bought, P.sold], [0, 105000, 23000, 0, 1], 'Philly: spent $0, sales $1,050, profit $230');
+  eq(fmtMoney(P.profit, { sign: true }), '+$230', 'Philly profit shown as +$230');
+  const O = overallTotals(store.cards);
+  eq([O.profit, O.sales, O.spent, O.soldCount, O.inventoryCount, O.inventoryCost], [23000, 105000, 80000, 1, 0, 0], 'overall: profit $230, sales $1,050, spent $800');
+  eq(H.profit + P.profit, O.profit, 'show profits add up to the overall profit (counted once)');
+  const B = bs();
+  eq([B.profit, B.sales, B.soldCount], [23000, 105000, 1], 'businessSummary: profit $230 counted once');
+  eq(B.cash, 23000, 'cash: −$800 paid + $1,030 received = +$230');
+  const hAct = showActivity(store.state, hbg.id);
+  eq(hAct.map((a) => a.type), ['buy'], 'Harrisburg activity: just the purchase');
+  eq(hAct[0] && hAct[0].card.sale && hAct[0].card.sale.showId, phl.id, 'Harrisburg purchase entry shows it sold at Philly');
+  const pAct = showActivity(store.state, phl.id);
+  eq(pAct.map((a) => a.type), ['sell'], 'Philly activity: just the sale');
+  eq(pAct[0] && pAct[0].card.buyShowId, hbg.id, 'Philly sale entry knows it was bought at Harrisburg');
+  const hist = cardHistory(allen);
+  eq(hist.map((e) => e.type), ['buy', 'sell'], 'card history: bought, then sold');
+  eq([hist[0].at, hist[1].at], [allen.buyAt, allen.sale.at], 'history uses the purchase and sale times');
+  ok(hist[0].at < hist[1].at, 'purchase is before the sale', hist.map((e) => e.at));
+  checkBalanced('Cross-show example');
+});
+
+test('1b. Unsold card: counts toward inventory cost, comp is never profit', ['store', 'ledger'], async () => {
+  const { phl } = ctx;
+  const id = uid(); ctx.mahomesId = id;
+  await store.buyCard({ id, name: '2017 Prizm Patrick Mahomes RC PSA 9', buyShowId: phl.id, costCents: 30000, compSource: 'pct', compPct: 75 });
+  const O = overallTotals(store.cards);
+  eq([O.inventoryCost, O.inventoryCount], [30000, 1], 'unsold card: $300 of inventory, 1 card');
+  eq(O.compEstimate, 40000, 'its estimated comp is $400 (paid 75%)');
+  eq(O.profit, 23000, 'profit is still $230 — comp is not profit');
+  const B = bs();
+  eq([B.inventoryCost, B.compEstimate, B.profit, B.net], [30000, 40000, 23000, 23000], 'businessSummary: inventory $300 at cost, comp $400 separate, profit $230');
+  eq(B.total, B.cash + B.digital + 30000, 'total counts the card at cost ($300), not at comp ($400)');
+  const P = showTotals(store.cards, phl.id);
+  eq([P.spent, P.profit], [30000, 23000], 'Philly: spent $300, profit unchanged');
+  const id2 = uid();
+  await store.buyCard({ id: id2, name: 'Elly De La Cruz RC', buyShowId: phl.id, costCents: 14000, compSource: 'comp', compCents: 19000 });
+  eq(overallTotals(store.cards).compEstimate, 59000, 'a dollar comp adds to the comp estimate');
+  eq(bs().profit, 23000, 'still no comp in profit');
+  await store.deleteCard(id2);
+  eq([overallTotals(store.cards).compEstimate, bs().inventoryCost], [40000, 30000], 'deleting the extra card removes its cost and comp');
+  checkBalanced('Unsold card');
+});
+
+test('1c. Sale at a loss: bought $500, sold $420 with $5 shipping = −$85', ['store', 'ledger', 'money'], async () => {
+  const { phl } = ctx;
+  const id = uid(); ctx.lukaId = id;
+  await store.buyCard({ id, name: '2018 Prizm Luka Doncic RC', buyShowId: phl.id, costCents: 50000 });
+  ctx.beforeLukaSale = snapshotTotals();
+  await sleep(5);
+  await store.sellCard(id, { showId: phl.id, priceCents: 42000, feesCents: 0, shippingCents: 500 });
+  const luka = store.cardsById.get(id);
+  eq(profitOf(luka), -8500, '$420 − $500 − $5 shipping = −$85');
+  eq(fmtMoney(profitOf(luka), { sign: true }), '−$85', 'shown as −$85');
+  const P = showTotals(store.cards, phl.id);
+  eq([P.profit, P.sales], [14500, 147000], 'Philly: profit $230 − $85 = $145, sales $1,470');
+  eq([overallTotals(store.cards).profit, bs().profit], [14500, 14500], 'overall profit $145');
+  checkBalanced('Sale at a loss');
+});
+
+test('1d. Undo a sale restores totals everywhere', ['store', 'ledger'], async () => {
+  const { phl, lukaId } = ctx;
+  await sleep(5);
+  await store.undoSale(lukaId);
+  const luka = store.cardsById.get(lukaId);
+  eq(luka.sale, null, 'card is available again');
+  eq(snapshotTotals(), ctx.beforeLukaSale, 'every total is back to what it was before the sale (shows, overall, money, drawers, people, running totals)');
+  eq([showTotals(store.cards, phl.id).sales, showTotals(store.cards, phl.id).profit, bs().inventoryCost], [105000, 23000, 80000], 'Philly sales $1,050, profit $230, inventory $800');
+  const hist = cardHistory(luka);
+  eq(hist.map((e) => e.type), ['buy', 'past-sale', 'undo-sale'], 'history: bought, the earlier sale, then the undo');
+  ok(hist[2] && /Sale undone \(was \$420 at Philly, \$5 costs\)/.test(hist[2].text), 'the undo note says what was undone', hist[2] && hist[2].text);
+  eq(showActivity(store.state, phl.id).filter((a) => a.card && a.card.id === lukaId).map((a) => a.type), ['buy'], 'the undone sale is no longer listed');
+  const n = store.events.length;
+  const e = await caught(() => store.undoSale(lukaId));
+  ok(e === null, 'undoing an unsold card is a no-op', errInfo(e));
+  eq(store.events.length, n, 'and records nothing');
+  checkBalanced('After the undo');
+});
+
+test('1e. Corrections recalculate everywhere', ['store', 'ledger'], async () => {
+  const { hbg, phl, allenId } = ctx;
+  const card = () => store.cardsById.get(allenId);
+  eq(await store.editCard(allenId, { costCents: 75000 }), true, 'correction saved');
+  eq(showTotals(store.cards, hbg.id).spent, 75000, 'Harrisburg spent corrected to $750');
+  eq(showTotals(store.cards, phl.id).profit, 28000, 'Philly profit recalculated to $280');
+  eq(compValueOf(card()), 93750, 'comp from 80% follows the corrected price ($937.50)');
+  await store.editCard(allenId, { sale: { feesCents: 3000 } });
+  eq(showTotals(store.cards, phl.id).profit, 27000, 'fee correction: profit $270');
+  await store.editCard(allenId, { sale: { showId: hbg.id } });
+  eq([showTotals(store.cards, hbg.id).sales, showTotals(store.cards, phl.id).sales], [105000, 0], 'moving the sale to Harrisburg moves the sales total');
+  await store.editCard(allenId, { sale: { showId: phl.id } });
+  await store.editCard(allenId, { costCents: 80000, sale: { feesCents: 2000 } });
+  eq(showTotals(store.cards, phl.id).profit, 23000, 'restored: profit back to $230');
+  const edits = cardHistory(card()).filter((e) => e.type === 'edit');
+  eq(edits.length, 5, 'each of the 5 corrections is in the card history');
+  ok(edits[0] && edits[0].text.includes('Purchase price corrected $800 → $750'), 'history says what changed', edits[0] && edits[0].text);
+  const n = store.events.length;
+  eq(await store.editCard(allenId, { costCents: 80000 }), false, 'a "correction" that changes nothing returns false');
+  eq(store.events.length, n, 'and records nothing');
+  checkBalanced('After corrections');
+});
+
+// =====================================================================================
+// 2. Double-tap safety
+// =====================================================================================
+test('2. Double-tap safety', ['store', 'ledger', 'events'], async () => {
+  await freshStore();
+  const show = await store.createShow({ name: 'Tap show', date: '2026-05-01' });
+  const cid = uid();
+  await store.buyCard({ id: cid, name: 'Race card', buyShowId: show.id, costCents: 1000 });
+  let n = store.events.length;
+  const race = await Promise.allSettled([
+    store.sellCard(cid, { showId: show.id, priceCents: 2000 }),
+    store.sellCard(cid, { showId: show.id, priceCents: 2500 }),
+  ]);
+  eq(race.map((r) => r.status), ['fulfilled', 'rejected'], 'two simultaneous sells → the first saved, the second refused');
+  ok(race[1].reason instanceof AlreadySoldError && race[1].reason.code === 'already_sold', 'the second throws AlreadySoldError', errInfo(race[1].reason));
+  eq(store.cardsById.get(cid).sale.priceCents, 2000, 'the first sale stands');
+  eq(store.events.length, n + 1, 'exactly one sale event in memory');
+  eq((await dbEvents()).filter((e) => e.type === 'card.sell').length, 1, 'exactly one sale event in the database');
+  eq(showTotals(store.cards, show.id).sales, 2000, 'sales counted once');
+
+  const c2 = uid();
+  await store.buyCard({ id: c2, name: 'Form card', buyShowId: show.id, costCents: 1000 });
+  const evId = uid(); n = store.events.length;
+  const race2 = await Promise.allSettled([
+    store.sellCard(c2, { showId: show.id, priceCents: 3000 }, { eventId: evId }),
+    store.sellCard(c2, { showId: show.id, priceCents: 3000 }, { eventId: evId }),
+  ]);
+  eq(race2.map((r) => r.status), ['fulfilled', 'rejected'], 'double tap on one sell form (same event id) → one sale');
+  ok(race2[1].reason instanceof AlreadySoldError, 'the repeat throws AlreadySoldError', errInfo(race2[1].reason));
+  eq(store.events.length, n + 1, 'one event recorded');
+  await refused(() => store.sellCard(cid, { showId: show.id, priceCents: 1 }), 'already_sold', 'selling a sold card again later');
+
+  const draft = { id: uid(), name: 'Dup test', buyShowId: show.id, costCents: 500 };
+  n = store.events.length;
+  const [b1, b2] = await Promise.all([store.buyCard({ ...draft }), store.buyCard({ ...draft })]);
+  eq([b1.duplicate, b2.duplicate], [false, true], 'two simultaneous saves of one purchase → one saved, the other reported as duplicate');
+  eq(store.cards.filter((c) => c.id === draft.id).length, 1, 'one card');
+  eq(store.events.length, n + 1, 'one event in memory');
+  eq((await dbEvents()).filter((e) => e.id === draft.id).length, 1, 'one event in the database');
+  const b3 = await store.buyCard({ ...draft, costCents: 999 });
+  eq(b3.duplicate, true, 'a later third tap is also a duplicate');
+  eq(store.cardsById.get(draft.id).costCents, 500, 'and changes nothing');
+  eq(showTotals(store.cards, show.id).spent, 2500, 'spent counts the purchase once ($10 + $10 + $5)');
+
+  const give = uid();
+  await store.buyCard({ id: give, name: 'Trade bait', buyShowId: show.id, costCents: 3000 });
+  const getId = uid();
+  const td = { id: uid(), showId: show.id, payment: 'cash', gives: [{ cardId: give, valueCents: 4000 }], gets: [{ draft: { id: getId, name: 'Trade target' }, valueCents: 4500 }] };
+  n = store.events.length;
+  const [t1, t2] = await Promise.all([store.makeTrade(td), store.makeTrade(td)]);
+  eq([t1.duplicate, t2.duplicate], [false, true], 'two simultaneous saves of one trade → one saved, the other duplicate');
+  eq([store.state.trades.size, store.cards.filter((c) => c.id === getId).length, store.events.length - n], [1, 1, 1], 'one trade, one received card, one event');
+  eq(store.cardsById.get(give).sale.priceCents, 4000, 'the given card is sold once, at its trade value');
+  eq((await store.makeTrade(td)).duplicate, true, 'saving the same trade again later is a duplicate');
+
+  const cashId = uid();
+  const entry = { kind: 'in', amountCents: 50000, account: 'cash', date: '2026-05-01', note: 'float' };
+  n = store.events.length;
+  const [a1, a2] = await Promise.all([store.addCash({ ...entry }, { id: cashId }), store.addCash({ ...entry }, { id: cashId })]);
+  eq([a1.duplicate, a2.duplicate, a1.id, a2.id], [false, true, cashId, cashId], 'two simultaneous saves of one money entry → one saved, the other duplicate');
+  eq([store.state.cash.size, store.events.length - n, bs().moneyIn], [1, 1, 50000], 'one entry, one event, $500 added once');
+  eq((await store.addCash({ ...entry, amountCents: 1 }, { id: cashId })).duplicate, true, 'a later repeat is a duplicate too');
+  eq(store.state.cash.get(cashId).amountCents, 50000, 'and changes nothing');
+
+  n = store.events.length;
+  const u = await Promise.allSettled([store.undoSale(cid), store.undoSale(cid)]);
+  eq(u.map((r) => r.status), ['fulfilled', 'fulfilled'], 'two undo taps don’t throw');
+  eq([store.events.length - n, store.cardsById.get(cid).sale], [1, null], 'only one undo recorded');
+  const d = await Promise.allSettled([store.deleteCard(draft.id), store.deleteCard(draft.id)]);
+  eq(d.map((r) => r.status), ['fulfilled', 'rejected'], 'two delete taps → one delete');
+  eq(d[1].reason && d[1].reason.code, 'missing', 'the second delete is refused as missing');
+  const ut = await Promise.allSettled([store.undoTrade(td.id), store.undoTrade(td.id)]);
+  eq(ut.map((r) => r.status), ['fulfilled', 'rejected'], 'two undo-trade taps → one undo');
+  eq([ut[1].reason && ut[1].reason.code, store.state.trades.get(td.id).undone], ['missing', true], 'the trade is undone once');
+
+  const dbn = (await dbEvents()).length, lc = store.localCounter;
+  await refused(() => store.sellCard('no-such-card', { showId: show.id, priceCents: 1 }), 'missing', 'selling a card that doesn’t exist');
+  eq([(await dbEvents()).length, store.localCounter], [dbn, lc], 'a refused action writes nothing and uses up no local number');
+  const locals = store.events.map((e) => e.local);
+  ok(locals.every((v, i) => v === i + 1), 'local numbers are 1, 2, 3… with no gaps or repeats', locals);
+  checkBalanced('Double-tap');
+});
+
+// =====================================================================================
+// 3. People
+// =====================================================================================
+test('3. People: who bought, who sold, who recorded it', ['store', 'ledger'], async () => {
+  await freshStore();
+  const alex = await store.addPerson('Alex');
+  const jordan = await store.addPerson('  Jordan ');
+  eq(store.peopleById.get(jordan).name, 'Jordan', 'names are trimmed');
+  eq(store.myPersonId, null, 'nobody is "me" until chosen');
+  await store.createShow({ name: 'Before', date: '2026-06-01' });
+  eq(store.events[store.events.length - 1].author, null, 'events have no author before choosing who uses this phone');
+  await store.setMyPerson(alex);
+  eq(store.myPersonId, alex, 'this phone is Alex’s');
+  const show = await store.createShow({ name: 'People show', date: '2026-06-02', cashBroughtCents: 100000 });
+  eq(store.events[store.events.length - 1].author, alex, 'show.create authored by Alex');
+  const c1 = uid(), c2 = uid(), c3 = uid();
+  await store.buyCard({ id: c1, name: 'Card one', buyShowId: show.id, costCents: 80000, boughtBy: alex });
+  const card1 = store.cardsById.get(c1);
+  eq([card1.boughtBy, store.events[store.events.length - 1].author, card1.log[0].by, cardHistory(card1)[0].by], [alex, alex, alex, alex], 'boughtBy, event author, log and history all say Alex');
+  await store.setMyPerson(jordan);
+  await sleep(3);
+  await store.sellCard(c1, { showId: show.id, priceCents: 105000, feesCents: 2000, soldBy: jordan });
+  eq([store.cardsById.get(c1).sale.soldBy, store.events[store.events.length - 1].author], [jordan, jordan], 'soldBy and event author = Jordan');
+  eq(cardHistory(store.cardsById.get(c1)).map((h) => h.by), [alex, jordan], 'history shows who logged each step');
+  await store.buyCard({ id: c2, name: 'Card two', buyShowId: show.id, costCents: 5000, boughtBy: jordan });
+  await store.sellCard(c2, { showId: show.id, priceCents: 4000, soldBy: alex });
+  await store.buyCard({ id: c3, name: 'Card three', buyShowId: show.id, costCents: 700 });
+  await store.addCash({ kind: 'in', amountCents: 100000, account: 'cash', date: '2026-06-02', personId: alex });
+  await store.addCash({ kind: 'expense', amountCents: 2000, account: 'cash', date: '2026-06-02', personId: jordan, showId: show.id });
+  await store.addCash({ kind: 'out', amountCents: 500, account: 'digital', date: '2026-06-02', personId: alex });
+  const pt = personTotals(store.state);
+  const pick = (p) => p && [p.boughtCount, p.boughtCents, p.soldCount, p.salesCents, p.profitCents, p.moneyIn, p.moneyOut, p.expenses];
+  eq(pick(pt.get(alex)), [1, 80000, 1, 4000, -1000, 100000, 500, 0], 'Alex: bought 1 ($800), sold 1 ($40, −$10), added $1,000, took out $5');
+  eq(pick(pt.get(jordan)), [1, 5000, 1, 105000, 23000, 0, 0, 2000], 'Jordan: bought 1 ($50), sold 1 ($1,050, +$230), $20 expense');
+  eq(pick(pt.get('')), [1, 700, 0, 0, 0, 0, 0, 0], 'nobody chosen: the $7 card');
+  eq([...pt.values()].reduce((s, p) => s + p.profitCents, 0), bs().profit, 'per-person profit adds up to the total profit');
+  await store.countDrawer(show.id, 100000);
+  eq(store.showsById.get(show.id).countedBy, jordan, 'the drawer count remembers who counted (Jordan)');
+  await store.setMyPerson('not-a-person');
+  eq(store.myPersonId, null, 'an unknown person id is treated as nobody');
+  await store.addCash({ kind: 'in', amountCents: 1, account: 'cash', date: '2026-06-02' });
+  eq(store.events[store.events.length - 1].author, null, 'so the event has no author');
+  await store.editPerson(jordan, { archived: true });
+  eq([store.activePeople.map((p) => p.id), store.people.length], [[alex], 2], 'archiving hides Jordan from the picker but keeps the record');
+  eq(personTotals(store.state).get(jordan).salesCents, 105000, 'archived people keep their history');
+  checkBalanced('People');
+});
+
+// =====================================================================================
+// 4. Cash
+// =====================================================================================
+test('4. Cash: shared reserve, show drawers, counts, already-owned stock', ['store', 'ledger', 'events'], async () => {
+  await freshStore();
+  const D0 = '2026-02-01', DA = '2026-03-01', DB = '2026-03-15';
+  await store.addCash({ kind: 'in', amountCents: 2000000, account: 'cash', date: D0, note: 'Opening cash' });
+  await store.addCash({ kind: 'in', amountCents: 500000, account: 'digital', date: D0, note: 'Opening bank' });
+  let B = bs();
+  eq([B.cash, B.digital, B.moneyIn, B.total], [2000000, 500000, 2500000, 2500000], 'opening money: $20,000 cash + $5,000 bank & apps = $25,000');
+  checkBalanced('Opening money');
+  const A = await store.createShow({ name: 'Show A', date: DA, cashBroughtCents: 1000000 });
+  const SB = await store.createShow({ name: 'Show B', date: DB });
+  eq(store.showsById.get(SB.id).cashBroughtCents, null, 'Show B starts with no cash brought');
+  await store.setShowCash(SB.id, 400000);
+  eq([store.showsById.get(A.id).cashBroughtCents, store.showsById.get(SB.id).cashBroughtCents], [1000000, 400000], 'Show A brought $10,000, Show B $4,000');
+  eq(bs().cash, 2000000, 'bringing cash to a show doesn’t change the cash total (the drawer is part of it)');
+
+  const c1 = uid(), c2 = uid(), c3 = uid(), c4 = uid();
+  await store.buyCard({ id: c1, name: 'Allen', buyShowId: A.id, costCents: 80000, payment: 'cash' });
+  await store.buyCard({ id: c2, name: 'Elly', buyShowId: A.id, costCents: 14000, payment: 'digital' });
+  await store.buyCard({ id: c3, name: 'Charizard', buyShowId: A.id, costCents: 62000, payment: 'cash' });
+  await store.addCash({ kind: 'expense', amountCents: 10000, account: 'cash', date: DA, showId: A.id, note: 'Table fee' });
+  let dA = drawerFor(store.state, A.id);
+  eq([dA.brought, dA.cashIn, dA.cashOut, dA.expected], [1000000, 0, 152000, 848000], 'drawer A: $10,000 − $800 − $620 − $100 fee = $8,480 expected');
+  eq(dA.digitalNet, -14000, 'the $140 digital purchase is not in the drawer (digital −$140)');
+  eq(drawerFor(store.state, SB.id).expected, 400000, 'nothing at Show A touches Show B’s drawer');
+  B = bs();
+  eq([B.cash, B.digital, B.inventoryCost, B.expenses, B.total], [1848000, 486000, 156000, 10000, 2490000], 'cash $18,480, bank $4,860, inventory $1,560; total $24,900 = $25,000 − $100 fee');
+  checkBalanced('Buys and a fee at Show A');
+  await store.sellCard(c3, { showId: A.id, priceCents: 70000, payment: 'digital' });
+  dA = drawerFor(store.state, A.id);
+  eq([dA.expected, dA.digitalNet], [848000, 56000], 'a digital sale doesn’t change the drawer (digital −$140 + $700)');
+  eq([bs().cash, bs().digital], [1848000, 556000], 'the $700 went to bank & apps');
+
+  const cashBefore = bs().cash;
+  await store.countDrawer(A.id, 843000, 'short a fifty');
+  dA = drawerFor(store.state, A.id);
+  eq([dA.counted, dA.diff], [843000, -5000], 'counted $8,430 → $50 short');
+  eq(bs().cash - cashBefore, -5000, 'being $50 short lowers cash by exactly $50');
+  eq([bs().overShort, bs().digital], [-5000, 556000], 'over/short −$50; bank untouched');
+  const sA = store.showsById.get(A.id);
+  ok(sA.countNote === 'short a fifty' && Number.isFinite(sA.countedAt), 'count note and time saved', [sA.countNote, sA.countedAt]);
+  checkBalanced('Drawer A counted short');
+  await store.countDrawer(A.id, 850000);
+  eq([drawerFor(store.state, A.id).diff, bs().cash - cashBefore], [2000, 2000], 'recount $8,500: $20 over raises cash by exactly $20');
+
+  await store.sellCard(c1, { showId: SB.id, priceCents: 105000, feesCents: 2000, payment: 'cash' });
+  const feeB = await store.addCash({ kind: 'expense', amountCents: 15000, account: 'cash', date: DB, showId: SB.id, note: 'Table fee' });
+  await store.buyCard({ id: c4, name: '151 Charizard', buyShowId: SB.id, costCents: 26000, payment: 'digital' });
+  let dB = drawerFor(store.state, SB.id);
+  eq([dB.cashIn, dB.cashOut, dB.expected, dB.digitalNet], [103000, 15000, 488000, -26000], 'drawer B: $4,000 + $1,030 sale − $150 fee = $4,880; the digital buy stays out');
+  eq(drawerFor(store.state, A.id).expected, 848000, 'selling at B a card bought at A doesn’t change drawer A');
+  await store.countDrawer(SB.id, 488000);
+  eq(drawerFor(store.state, SB.id).diff, 0, 'drawer B counted exactly');
+  eq(allMovements(store.state).filter((m) => m.kind === 'count' && m.showId === SB.id).length, 0, 'an exact count adds no over/short entry');
+  checkBalanced('Show B');
+
+  let b0 = bs();
+  await store.editCard(c1, { sale: { priceCents: 100000 } });
+  dB = drawerFor(store.state, SB.id);
+  eq([dB.expected, dB.diff], [483000, 5000], 'sale price corrected $1,050 → $1,000 after the count: drawer B is now $50 over');
+  eq([bs().cash, bs().profit - b0.profit, bs().overShort - b0.overShort], [b0.cash, -5000, 5000], 'cash stays what was counted; profit −$50; over/short +$50');
+  checkBalanced('Sale corrected after the count');
+  b0 = bs();
+  await store.editCard(c1, { costCents: 79000 });
+  dA = drawerFor(store.state, A.id);
+  eq([dA.expected, dA.diff], [849000, 1000], 'cash purchase corrected $800 → $790 after the count: drawer A now $10 over');
+  eq([bs().cash, bs().profit - b0.profit, bs().overShort - b0.overShort], [b0.cash, 1000, -1000], 'cash unchanged; profit +$10; over/short −$10');
+  checkBalanced('Purchase corrected after the count');
+
+  b0 = bs();
+  await store.setShowCash(A.id, null);
+  const sA2 = store.showsById.get(A.id);
+  eq([sA2.cashBroughtCents, sA2.countedCents, sA2.countedAt, sA2.countedBy, sA2.countNote], [null, null, null, null, ''], 'clearing the cash brought clears the count');
+  dA = drawerFor(store.state, A.id);
+  eq([dA.expected, dA.counted, dA.diff], [null, null, null], 'drawer A has no expected amount or difference');
+  eq([bs().cash - b0.cash, bs().overShort - b0.overShort], [-1000, -1000], 'its $10 over no longer counts');
+  await refused(() => store.countDrawer(A.id, 100000), 'no_start', 'counting a drawer with no cash brought');
+  b0 = bs();
+  await store.countDrawer(SB.id, null);
+  dB = drawerFor(store.state, SB.id);
+  eq([dB.counted, dB.diff, bs().cash - b0.cash], [null, null, -5000], 'clearing a count removes its over/short');
+  checkBalanced('Counts cleared');
+
+  b0 = bs();
+  const dBo = drawerFor(store.state, SB.id);
+  const ownedId = uid();
+  const oe = await caught(() => store.buyCard({ id: ownedId, name: 'Shop stock (already owned)', buyShowId: SB.id, costCents: 30000, payment: 'owned' }));
+  ok(oe === null, 'a card marked "already owned" can be recorded', errInfo(oe));
+  if (oe === null) {
+    eq(store.cardsById.get(ownedId).payment, 'owned', 'payment stored as owned');
+    eq([bs().cash, bs().digital], [b0.cash, b0.digital], '"already owned" moves no money');
+    eq([bs().inventoryCost - b0.inventoryCost, bs().ownedIn - b0.ownedIn], [30000, 30000], 'inventory +$300, counted as stock brought in');
+    eq(drawerFor(store.state, SB.id).expected, dBo.expected, 'the drawer is unchanged');
+    eq(baseMovements(store.state).filter((m) => m.ref === ownedId).length, 0, 'no money movement for it');
+    checkBalanced('Already-owned card');
+    await store.sellCard(ownedId, { showId: SB.id, priceCents: 35000, payment: 'cash' });
+    eq([profitOf(store.cardsById.get(ownedId)), bs().cash - b0.cash], [5000, 35000], 'selling it: profit $50 and $350 cash in');
+    checkBalanced('Already-owned card sold');
+  }
+
+  b0 = bs();
+  await store.addCash({ kind: 'move', amountCents: 300000, account: 'cash', toAccount: 'digital', date: DB, note: 'Bank deposit' });
+  eq([bs().cash - b0.cash, bs().digital - b0.digital, bs().total - b0.total], [-300000, 300000, 0], 'moving $3,000 cash to the bank changes neither the total nor profit');
+  await refused(() => store.addCash({ kind: 'move', amountCents: 100, account: 'cash', toAccount: 'cash', date: DB }), 'invalid', 'a move to the same account');
+  b0 = bs();
+  await store.addCash({ kind: 'out', amountCents: 100000, account: 'digital', date: DB, note: 'Owner draw' });
+  eq([bs().digital - b0.digital, bs().moneyOut - b0.moneyOut, bs().total - b0.total], [-100000, 100000, -100000], 'taking out $1,000 from the bank');
+  const dB0 = drawerFor(store.state, SB.id);
+  await store.addCash({ kind: 'expense', amountCents: 2500, account: 'digital', date: DB, showId: SB.id, note: 'Card reader fee' });
+  dB = drawerFor(store.state, SB.id);
+  eq([dB.expected, dB.digitalNet - dB0.digitalNet, showExpenses(store.state, SB.id)], [dB0.expected, -2500, 17500], 'a digital expense is not in the drawer but is a show expense');
+  await store.editCash(feeB.id, { amountCents: 12000 });
+  eq(drawerFor(store.state, SB.id).expected, dB0.expected + 3000, 'editing the cash fee $150 → $120 updates the drawer');
+  await store.deleteCash(feeB.id);
+  eq(drawerFor(store.state, SB.id).expected, dB0.expected + 15000, 'deleting the fee removes it from the drawer');
+  await refused(() => store.editCash(feeB.id, { amountCents: 1 }), 'missing', 'editing a deleted entry');
+  await refused(() => store.addCash({ kind: 'in', amountCents: 0, account: 'cash', date: DB }), 'invalid', 'a $0 entry');
+  await refused(() => store.addCash({ kind: 'in', amountCents: 100, account: 'paypal', date: DB }), 'invalid', 'an unknown account');
+  await refused(() => store.addCash({ kind: 'expense', amountCents: 100, account: 'cash', date: DB, showId: 'no-such-show' }), 'missing', 'an entry for a show that doesn’t exist');
+  checkBalanced('End of cash scenario');
+});
+
+test('4c. A drawer count goes stale when cash moves at the show after it (late)', ['store', 'ledger'], async () => {
+  await freshStore();
+  const S = await store.createShow({ name: 'Late show', date: '2026-08-01', cashBroughtCents: 100000 });
+  const a = uid(), b = uid(), c = uid(), d = uid(), o = uid();
+  await store.buyCard({ id: a, name: 'Before the count', buyShowId: S.id, costCents: 20000, payment: 'cash' });
+  await store.buyCard({ id: d, name: 'Trade bait', buyShowId: S.id, costCents: 10000, payment: 'cash' });
+  const dr = () => drawerFor(store.state, S.id);
+  const pick = () => { const x = dr(); return [x.late, x.expected, x.diff]; };
+  eq(pick(), [0, 70000, null], 'not counted yet: late 0, expected $700');
+  await sleep(5);
+  await store.countDrawer(S.id, 70000);
+  eq(pick(), [0, 70000, 0], 'counted exactly: late 0, diff 0');
+  await sleep(5);
+  await store.buyCard({ id: b, name: 'After the count', buyShowId: S.id, costCents: 15000, payment: 'cash' });
+  eq(pick(), [1, 55000, 15000], 'a $150 cash buy after the count: late 1, and the difference shifts by its cost');
+  checkBalanced('Cash buy after the count');
+  await store.buyCard({ id: c, name: 'Digital after', buyShowId: S.id, costCents: 5000, payment: 'digital' });
+  await store.buyCard({ id: o, name: 'Owned after', buyShowId: S.id, costCents: 7000, payment: 'owned' });
+  await store.addCash({ kind: 'expense', amountCents: 1000, account: 'digital', date: '2026-08-01', showId: S.id });
+  eq(dr().late, 1, 'a digital buy, an already-owned card and a digital expense after the count are not late (no cash moved)');
+  const fee = await store.addCash({ kind: 'expense', amountCents: 2000, account: 'cash', date: '2026-08-01', showId: S.id });
+  eq(pick(), [2, 53000, 17000], 'a $20 cash expense at the show after the count: late 2');
+  await store.addCash({ kind: 'in', amountCents: 5000, account: 'cash', date: '2026-08-01' });
+  eq(dr().late, 2, 'cash not tagged to the show is not late for its drawer');
+  await store.sellCard(b, { showId: S.id, priceCents: 30000, payment: 'cash' });
+  eq(pick(), [3, 83000, -13000], 'a $300 cash sale after the count: late 3');
+  await sleep(5);
+  await store.countDrawer(S.id, 83000);
+  eq(pick(), [0, 83000, 0], 'recount: late back to 0');
+  await sleep(5);
+  await store.editCard(a, { costCents: 21000 });
+  eq(pick(), [0, 82000, 1000], 'correcting a cash cost after the recount keeps its purchase time: not late, but the difference recalculates');
+  await store.editCard(b, { sale: { priceCents: 31000 } });
+  eq(pick(), [0, 83000, 0], 'correcting a cash sale price is not late either');
+  await store.editCash(fee.id, { amountCents: 2500 });
+  eq(pick(), [0, 82500, 500], 'correcting a cash expense is not late either');
+  checkBalanced('Corrections after the recount');
+  await sleep(5);
+  const t = uid();
+  await store.makeTrade({ id: t, showId: S.id, payment: 'cash', gives: [{ cardId: d, valueCents: 12000 }], gets: [{ draft: { id: uid(), name: 'Traded in' }, valueCents: 15000 }] });
+  eq(pick(), [1, 79500, 3500], 'paying $30 cash in a trade after the count: late 1 (counted $830 vs expected $795)');
+  await store.countDrawer(S.id, null);
+  eq(pick(), [0, 79500, null], 'clearing the count: late 0');
+  checkBalanced('Late scenario');
+});
+
+test('4b. Running total by show', ['store', 'ledger'], async () => {
+  await freshStore();
+  const S2 = await store.createShow({ name: 'Second', date: '2026-03-15' });
+  const S1 = await store.createShow({ name: 'First', date: '2026-03-01' });
+  const S3 = await store.createShow({ name: 'Third (same day as Second)', date: '2026-03-15' });
+  await store.addCash({ kind: 'in', amountCents: 1000000, account: 'cash', date: '2026-02-20', note: 'before the first show' });
+  await store.addCash({ kind: 'expense', amountCents: 5000, account: 'cash', date: '2026-03-10', note: 'between shows' });
+  await store.addCash({ kind: 'in', amountCents: 20000, account: 'digital', date: '2026-03-15', note: 'same day as Second' });
+  const X = uid(), Y = uid(), Z = uid();
+  await store.buyCard({ id: X, name: 'X', buyShowId: S1.id, costCents: 30000 });
+  await store.buyCard({ id: Y, name: 'Y', buyShowId: S1.id, costCents: 10000 });
+  await store.addCash({ kind: 'expense', amountCents: 1000, account: 'cash', date: '2026-12-31', showId: S1.id, note: 'tagged to First, dated later' });
+  await store.sellCard(X, { showId: S2.id, priceCents: 50000 });
+  await store.buyCard({ id: Z, name: 'Z', buyShowId: S3.id, costCents: 7000, payment: 'digital' });
+  await store.sellCard(Y, { showId: S3.id, priceCents: 9000, feesCents: 100 });
+  let rows = runningByShow(store.state);
+  eq(rows.map((r) => r.show.id), [S1.id, S2.id, S3.id], 'rows oldest → newest; same-day shows in the order created');
+  const pick = (r) => [r.cashAfter, r.digitalAfter, r.inventoryAfter, r.totalAfter, r.profitSoFar];
+  eq(pick(rows[0]), [959000, 0, 40000, 999000, 0], 'after First: $10,000 in − $400 cards − $10 tagged fee; the later untagged expense isn’t counted yet');
+  eq(pick(rows[1]), [1004000, 20000, 10000, 1034000, 20000], 'after Second: −$50 untagged (03-10) + $500 sale; +$200 bank dated the same day');
+  eq(pick(rows[2]), [1012900, 13000, 7000, 1032900, 18900], 'after Third: + $89 sale, −$70 digital card');
+  eq([rows[0].expenses, rows[0].spent, rows[1].sales], [1000, 40000, 50000], 'row details: First expenses $10, spent $400; Second sales $500');
+  let B = bs();
+  eq([rows[2].totalAfter, rows[2].profitSoFar], [B.total, B.profit], 'last row = business total and profit');
+  await store.setShowCash(S2.id, 100000);
+  await store.countDrawer(S2.id, 149000);
+  rows = runningByShow(store.state); B = bs();
+  eq([rows[1].drawer.diff, rows[1].cashAfter, rows[2].totalAfter], [-1000, 1003000, B.total], 'a $10 short count shows in its row and the last row still equals the total');
+  await store.addCash({ kind: 'in', amountCents: 1234, account: 'cash', date: '2026-04-01', note: 'after the last show' });
+  rows = runningByShow(store.state);
+  eq(rows[2].totalAfter, bs().total - 1234, 'an untagged entry dated after the last show is in no row (by design)');
+  checkBalanced('Running total');
+});
+
+// =====================================================================================
+// 5. Trades
+// =====================================================================================
+test('5. Trades', ['store', 'ledger', 'events'], async () => {
+  await freshStore();
+  const TA = await store.createShow({ name: 'Buy show', date: '2026-04-01' });
+  const T = await store.createShow({ name: 'Trade night', date: '2026-04-15', cashBroughtCents: 100000 });
+  const g1 = uid(), g2 = uid(), recv = uid(), u1 = uid();
+  await store.buyCard({ id: g1, name: 'Give one', buyShowId: TA.id, costCents: 10000 });
+  await store.buyCard({ id: g2, name: 'Give two', buyShowId: TA.id, costCents: 8000 });
+  await store.buyCard({ id: u1, name: 'Unsold bystander', buyShowId: TA.id, costCents: 2000 });
+  const snapAll = () => JSON.stringify({
+    B: bs(), dT: drawerFor(store.state, T.id), dTA: drawerFor(store.state, TA.id), sT: showTotals(store.cards, T.id), sTA: showTotals(store.cards, TA.id),
+    cards: store.cards.map((c) => [c.id, c.costCents, c.payment, c.buyShowId, c.sale]).sort(), act: showActivity(store.state, T.id).map((a) => a.key),
+    people: [...personTotals(store.state).values()],
+  });
+  const S0 = snapAll(); const b0 = bs(); const dT0 = drawerFor(store.state, T.id);
+  const t1 = uid();
+  const res = await store.makeTrade({ id: t1, showId: T.id, by: null, payment: 'cash', note: ' binder deal ',
+    gives: [{ cardId: g1, valueCents: 15000 }, { cardId: g2, valueCents: 10000 }],
+    gets: [{ draft: { id: recv, name: 'Received card', compSource: 'comp', compCents: 35000 }, valueCents: 30000 }] });
+  eq(res.duplicate, false, 'trade saved');
+  const tr = store.state.trades.get(t1);
+  eq(tr && [tr.cashCents, tr.giveTotal, tr.getTotal, tr.payment, tr.showId, tr.undone, tr.note], [5000, 25000, 30000, 'cash', T.id, false, 'binder deal'], 'gave $150 + $100 for $300 → we paid $50 cash');
+  const G1 = store.cardsById.get(g1), G2 = store.cardsById.get(g2), R = store.cardsById.get(recv);
+  eq([G1.sale.priceCents, G1.sale.payment, G1.sale.tradeId, G1.sale.showId, profitOf(G1)], [15000, 'trade', t1, T.id, 5000], 'given card 1 sold at its trade value ($150, profit $50)');
+  eq([G2.sale.priceCents, profitOf(G2)], [10000, 2000], 'given card 2 sold at $100 (profit $20)');
+  eq([R.costCents, R.payment, R.tradeId, R.buyShowId, R.sale, compValueOf(R)], [30000, 'trade', t1, T.id, null, 35000], 'received card costs its trade value ($300)');
+  let B = bs();
+  eq([B.cash - b0.cash, B.digital - b0.digital, B.inventoryCost - b0.inventoryCost, B.profit - b0.profit], [-5000, 0, 12000, 7000], 'cash −$50; inventory −$180 + $300; profit +$70');
+  let dT = drawerFor(store.state, T.id);
+  eq([dT.expected - dT0.expected, dT.cashOut], [-5000, 5000], 'the drawer at the trade show reflects the $50 paid');
+  checkBalanced('Trade, we pay $50');
+  eq(showActivity(store.state, T.id).map((a) => a.type), ['trade'], 'trade show activity: ONE trade row (no separate buy/sell rows)');
+  eq(showActivity(store.state, T.id)[0].trade.id, t1, 'the row is the trade');
+  eq(showActivity(store.state, TA.id).map((a) => a.type), ['buy', 'buy', 'buy'], 'the given cards still show where they were bought, with no extra sale rows');
+  eq([showTotals(store.cards, T.id).sales, showTotals(store.cards, T.id).profit], [25000, 7000], 'trade show: sales $250 at trade value, profit $70');
+  eq(cardHistory(G1).map((h) => h.type), ['buy', 'sell'], 'given card history: bought, then traded away');
+
+  // rejections
+  const bRej = JSON.stringify(bs()), nRej = store.events.length;
+  await refused(() => store.dispatch('trade.make', { trade: { id: uid(), showId: T.id, payment: 'cash', cashCents: 999, note: '', by: null,
+    gives: [{ cardId: u1, valueCents: 1000 }], gets: [{ valueCents: 3000, card: { id: uid(), name: 'X' } }] } }), 'invalid', 'a trade whose values don’t balance');
+  await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [], gets: [{ draft: { id: uid(), name: 'X' }, valueCents: 100 }] }), 'invalid', 'a trade giving nothing');
+  await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [{ cardId: u1, valueCents: 100 }], gets: [] }), 'invalid', 'a trade receiving nothing');
+  const sold = await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [{ cardId: g1, valueCents: 100 }], gets: [{ draft: { id: uid(), name: 'X' }, valueCents: 100 }] }), 'already_sold', 'giving a card that is already sold');
+  ok(sold instanceof AlreadySoldError, 'it is an AlreadySoldError', errInfo(sold));
+  await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [{ cardId: u1, valueCents: 100 }, { cardId: u1, valueCents: 200 }], gets: [{ draft: { id: uid(), name: 'X' }, valueCents: 300 }] }), 'invalid', 'giving the same card twice');
+  await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [{ cardId: 'no-such-card', valueCents: 100 }], gets: [{ draft: { id: uid(), name: 'X' }, valueCents: 100 }] }), 'missing', 'giving a card that doesn’t exist');
+  await refused(() => store.makeTrade({ id: uid(), showId: 'no-such-show', gives: [{ cardId: u1, valueCents: 100 }], gets: [{ draft: { id: uid(), name: 'X' }, valueCents: 100 }] }), 'missing', 'a trade at a show that doesn’t exist');
+  await refused(() => store.makeTrade({ id: uid(), showId: T.id, gives: [{ cardId: u1, valueCents: 100 }], gets: [{ draft: { id: g2, name: 'X' }, valueCents: 100 }] }), 'duplicate', 'receiving a card id that already exists');
+  eq([JSON.stringify(bs()), store.events.length, store.cardsById.get(u1).sale], [bRej, nRej, null], 'refused trades changed nothing');
+
+  // what a trade locks
+  await refused(() => store.deleteCard(recv), 'in_trade', 'deleting a card received in a trade');
+  await refused(() => store.deleteCard(g1), 'in_trade', 'deleting a card given in a trade');
+  await refused(() => store.undoSale(g1), 'in_trade', 'undoing a trade “sale” as a normal sale');
+  let n = store.events.length;
+  eq(await store.editCard(g1, { sale: { priceCents: 1 } }), false, 'editing a trade sale through editCard does nothing');
+  eq([store.events.length, store.cardsById.get(g1).sale.priceCents], [n, 15000], 'nothing recorded, price still $150');
+  await refused(() => store.dispatch('card.edit', { cardId: g1, patch: {}, salePatch: { saleId: store.cardsById.get(g1).sale.id, priceCents: 1 }, text: '' }), 'in_trade', 'a direct edit of a trade sale');
+  eq(await store.editCard(recv, { payment: 'cash' }), false, 'changing how a traded-in card was paid does nothing');
+  await refused(() => store.dispatch('card.edit', { cardId: recv, patch: { payment: 'cash' }, text: '' }), 'in_trade', 'a direct payment change on a traded-in card');
+  await refused(() => store.editCard(recv, { costCents: 25000 }), 'in_trade', 'correcting the cost of a traded-in card');
+  await refused(() => store.editCard(recv, { buyShowId: TA.id }), 'in_trade', 'moving a traded-in card to another show');
+  checkBalanced('After the refused trade edits');
+  eq(await store.editCard(recv, { name: 'Received card (PSA 9)' }), true, 'renaming a traded-in card is fine');
+
+  // undo
+  await store.sellCard(recv, { showId: T.id, priceCents: 40000 });
+  await refused(() => store.undoTrade(t1), 'changed', 'undoing a trade after the received card was sold');
+  eq(store.state.trades.get(t1).undone, false, 'the trade still stands');
+  await store.undoSale(recv);
+  await store.undoTrade(t1);
+  eq([store.cardsById.get(g1).sale, store.cardsById.get(g2).sale, store.cardsById.has(recv)], [null, null, false], 'undo: given cards back in inventory, received card removed');
+  eq([store.state.trades.get(t1).undone, Number.isFinite(store.state.trades.get(t1).undoneAt)], [true, true], 'trade marked undone');
+  eq(snapAll(), S0, 'everything (money, drawers, show totals, cards, activity, people) is exactly as before the trade');
+  eq(cardHistory(store.cardsById.get(g1)).map((h) => h.type), ['buy', 'past-sale', 'undo-sale'], 'given card history keeps the trade and its undo');
+  ok(cardHistory(store.cardsById.get(g1))[2].text === 'Trade undone — back in inventory', 'with a clear note', cardHistory(store.cardsById.get(g1))[2].text);
+  await refused(() => store.undoTrade(t1), 'missing', 'undoing the same trade twice');
+  checkBalanced('Trade undone');
+
+  // a trade where we receive cash, paid digitally
+  const h1 = uid(), small = uid(), t2 = uid();
+  await store.buyCard({ id: h1, name: 'Big card', buyShowId: T.id, costCents: 12000 });
+  const b2 = bs(); const dT2 = drawerFor(store.state, T.id);
+  await store.makeTrade({ id: t2, showId: T.id, payment: 'digital', gives: [{ cardId: h1, valueCents: 20000 }], gets: [{ draft: { id: small, name: 'Small card' }, valueCents: 5000 }] });
+  eq(store.state.trades.get(t2).cashCents, -15000, 'gave $200 for $50 → we received $150 (cashCents −15000)');
+  B = bs(); dT = drawerFor(store.state, T.id);
+  eq([B.digital - b2.digital, B.cash - b2.cash], [15000, 0], 'the $150 arrived in bank & apps, not cash');
+  eq([dT.expected, dT.digitalNet - dT2.digitalNet], [dT2.expected, 15000], 'the drawer is unchanged; digital +$150 at the show');
+  eq([profitOf(store.cardsById.get(h1)), B.profit - b2.profit, B.inventoryCost - b2.inventoryCost], [8000, 8000, -7000], 'profit $80; inventory −$120 + $50');
+  checkBalanced('Trade, we receive $150 digitally');
+  eq(showActivity(store.state, T.id).filter((a) => a.type === 'trade').map((a) => a.trade.id), [t2], 'only the live trade is listed');
+  ok(!showActivity(store.state, T.id).some((a) => a.type === 'sell' || (a.type === 'buy' && a.card.id === small)), 'no sale row for the given card, no buy row for the received card');
+  await refused(() => store.deleteShow(T.id), 'in_use', 'deleting a show with a live trade');
+});
+
+// =====================================================================================
+// 6. Replay order and sync semantics (pure, hand-built events from two phones)
+// =====================================================================================
+test('6a. Event order and sync conflicts (replay)', ['events'], async () => {
+  const base = [
+    showEv('S', { seq: 1 }), showEv('S2', { seq: 2, device: 'B' }),
+    buyEv('C1', 'S', 1000, { seq: 3 }), buyEv('C2', 'S', 2000, { seq: 4, device: 'B' }), buyEv('C3', 'S2', 3000, { seq: 5 }),
+    sellEv('C1', 'S', 1500, 'sale-A', { seq: 6, device: 'A', at: 1767000999000 }),
+    sellEv('C1', 'S2', 1700, 'sale-B', { seq: 7, device: 'B', at: 1767000000001, id: 'ev-sale-B' }),
+    E('cash.add', { entry: { id: 'K1', kind: 'in', amountCents: 50000, account: 'cash', date: '2026-03-01' } }, { seq: 8 }),
+    E('trade.make', { trade: { id: 'T1', showId: 'S', payment: 'cash', cashCents: 500, gives: [{ cardId: 'C2', valueCents: 2500 }], gets: [{ valueCents: 3000, card: { id: 'C4', name: 'Card C4' } }] } }, { seq: 9, device: 'B' }),
+    E('card.edit', { cardId: 'C3', patch: { costCents: 3300 }, text: 'fix' }, { seq: 10 }),
+    E('show.cash', { showId: 'S', broughtCents: 10000 }, { seq: 11 }),
+    E('show.count', { showId: 'S', countedCents: 10900, note: '' }, { seq: 12, device: 'B' }),
+    E('card.undoSale', { cardId: 'C1', saleId: 'sale-A' }, { seq: 13 }),
+    sellEv('C1', 'S2', 1800, 'sale-C', { seq: 14, device: 'B' }),
+    buyEv('C5', 'S2', 400, { local: 1 }),
+    sellEv('C5', 'S2', 600, 'sale-P', { local: 2 }),
+    E('person.add', { id: 'P1', name: 'Alex' }, { local: 3 }),
+  ];
+  const before = JSON.stringify(base);
+  const canon = replay(base);
+  eq(JSON.stringify(base), before, 'replay does not modify the events it is given');
+  eq(rejectedOf(canon), [['ev-sale-B', 'already_sold']], 'only the second sale of C1 is rejected');
+  eq(canon.cards.get('C1').sale.id, 'sale-C', 'C1: first sale (seq 6) won, was undone (seq 13), then re-sold (seq 14)');
+  eq([canon.cards.get('C5').sale.id, canon.people.has('P1'), canon.count], ['sale-P', true, base.length - 1], 'pending events apply after all numbered ones');
+  const rnd = mulberry32(42);
+  const canonJSON = stateJSON(canon), canonOrder = orderEvents(base).map((e) => e.id);
+  let same = 0, sameOrder = 0;
+  for (let k = 0; k < 300; k++) {
+    const arr = [...base];
+    for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; }
+    if (stateJSON(replay(arr)) === canonJSON) same++;
+    if (orderEvents(arr).map((e) => e.id).join() === canonOrder.join()) sameOrder++;
+  }
+  eq([same, sameOrder], [300, 300], '300 shuffles of the event list → identical order and identical state every time');
+  eq(stateJSON(replay(JSON.parse(JSON.stringify(base)))), canonJSON, 'the same events after a JSON round-trip (the sync wire) replay identically');
+
+  let st = replay([sellEv('C2', 'S', 999, 'sale-local', { local: 1, at: 1, id: 'ev-local' }), showEv('S', { seq: 1 }), buyEv('C2', 'S', 100, { seq: 2 }), sellEv('C2', 'S', 777, 'sale-remote', { seq: 50, device: 'B' })]);
+  eq([st.cards.get('C2').sale.id, rejectedOf(st)], ['sale-remote', [['ev-local', 'already_sold']]], 'a numbered sale beats a not-yet-synced one, even if the pending one is older and listed first');
+  st = replay([buyEv('PC', 'PS', 100, { local: 2 }), showEv('PS', { local: 1 })]);
+  eq([st.rejected.length, st.cards.has('PC')], [0, true], 'pending events replay in local order, not array order');
+  eq(orderEvents([showEv('Z', { local: 5, id: 'evb' }), buyEv('ZC', 'Z', 1, { local: 5, id: 'eva' })]).map((e) => e.id), ['eva', 'evb'], 'equal local numbers fall back to id order (deterministic)');
+  eq(orderEvents([showEv('Z', { seq: 3, id: 'evb' }), showEv('Y', { seq: 3, id: 'eva' })]).map((e) => e.id), ['eva', 'evb'], 'equal seqs fall back to id order');
+
+  const sold = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }),
+    sellEv('C', 'S', 300, 'sale-1', { seq: 3, device: 'A' }), sellEv('C', 'S', 250, 'sale-2', { seq: 4, device: 'B', id: 'ev-B-sale' })]);
+  eq([sold.cards.get('C').sale.id, rejectedOf(sold)], ['sale-1', [['ev-B-sale', 'already_sold']]], 'same card sold on two phones: the lower seq wins, the other is rejected');
+  ok(/already sold/.test(sold.rejected[0].reason) && /\$3 at Show S/.test(sold.rejected[0].reason) && /\$2\.50 sale/.test(sold.rejected[0].reason), 'the rejection explains both prices (300¢ kept, 250¢ set aside)', sold.rejected[0].reason);
+
+  st = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }), E('card.delete', { cardId: 'C' }, { seq: 3, device: 'B' }), E('card.edit', { cardId: 'C', patch: { costCents: 5 }, text: 'x' }, { seq: 4, id: 'ev-edit' })]);
+  eq([st.cards.has('C'), rejectedOf(st)], [false, [['ev-edit', 'missing']]], 'an edit of a card deleted on another phone is rejected');
+  st = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }), E('card.edit', { cardId: 'C', patch: { costCents: 5 }, text: 'x' }, { seq: 3 }), E('card.delete', { cardId: 'C' }, { seq: 4, device: 'B' })]);
+  eq([st.cards.has('C'), st.rejected.length], [false, 0], 'edit then delete (in that order) both apply');
+  st = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2, device: 'A' }), E('show.delete', { id: 'S' }, { seq: 3, device: 'B', id: 'ev-del' })]);
+  eq([st.shows.has('S'), st.cards.has('C'), rejectedOf(st)], [true, true, [['ev-del', 'in_use']]], 'deleting a show another phone bought at is rejected (in_use)');
+  st = replay([showEv('S', { seq: 1 }), E('show.delete', { id: 'S' }, { seq: 2, device: 'B' }), buyEv('C', 'S', 100, { seq: 3, device: 'A', id: 'ev-buy' })]);
+  eq([st.shows.has('S'), st.cards.has('C'), rejectedOf(st)], [false, false, [['ev-buy', 'missing']]], 'a buy at a show deleted first is rejected (missing)');
+  st = replay([showEv('S', { seq: 1 }), E('cash.add', { entry: { id: 'K', kind: 'expense', amountCents: 100, account: 'cash', date: '2026-03-01', showId: 'S' } }, { seq: 2 }), E('show.delete', { id: 'S' }, { seq: 3, id: 'ev-del2' })]);
+  eq(rejectedOf(st), [['ev-del2', 'in_use']], 'a show with a money entry can’t be deleted either');
+
+  const undo = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }), sellEv('C', 'S', 300, 'sale-1', { seq: 3 }),
+    E('card.undoSale', { cardId: 'C', saleId: 'sale-1' }, { seq: 4 }), sellEv('C', 'S', 400, 'sale-2', { seq: 5 }),
+    E('card.undoSale', { cardId: 'C', saleId: 'sale-1' }, { seq: 6, device: 'B', id: 'ev-stale-undo' }),
+    E('card.edit', { cardId: 'C', patch: {}, salePatch: { saleId: 'sale-1', priceCents: 1 }, text: 'x' }, { seq: 7, device: 'B', id: 'ev-stale-edit' })]);
+  eq([undo.cards.get('C').sale.id, undo.cards.get('C').sale.priceCents, rejectedOf(undo)], ['sale-2', 400, [['ev-stale-undo', 'changed'], ['ev-stale-edit', 'changed']]], 'an undo or correction aimed at an older sale is rejected (changed)');
+
+  st = replay([showEv('S', { seq: 1 }), E('card.teleport', { cardId: 'C' }, { seq: 2, id: 'ev-future' }), buyEv('C', 'S', 100, { seq: 3 }), sellEv('C', 'S', 200, 's', { seq: 4 })]);
+  eq([rejectedOf(st), st.cards.get('C') && st.cards.get('C').sale && st.cards.get('C').sale.priceCents, st.count], [[['ev-future', 'unknown']], 200, 3], 'an unknown event type is rejected as "unknown" and later events still apply');
+
+  st = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }), buyEv('D', 'S', 100, { seq: 3 }), sellEv('C', 'S', 200, 's', { seq: 4, device: 'B' }),
+    E('trade.make', { trade: { id: 'T', showId: 'S', cashCents: 0, gives: [{ cardId: 'D', valueCents: 100 }, { cardId: 'C', valueCents: 100 }], gets: [{ valueCents: 200, card: { id: 'E', name: 'E' } }] } }, { seq: 5, id: 'ev-trade' })]);
+  eq([rejectedOf(st), st.cards.has('E'), st.trades.size, st.cards.get('D').sale], [[['ev-trade', 'already_sold']], false, 0, null], 'a trade of a card sold on another phone is rejected with no partial effect');
+  st = replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 100, { seq: 2 }),
+    E('trade.make', { trade: { id: 'T', showId: 'S', cashCents: 0, gives: [{ cardId: 'C', valueCents: 100 }], gets: [{ valueCents: 100, card: { id: 'E', name: 'E' } }] } }, { seq: 3 }),
+    E('trade.undo', { tradeId: 'T' }, { seq: 4, device: 'A' }), E('trade.undo', { tradeId: 'T' }, { seq: 5, device: 'B', id: 'ev-undo2' })]);
+  eq([rejectedOf(st), st.cards.get('C').sale, st.cards.has('E')], [[['ev-undo2', 'missing']], null, false], 'the same trade undone on two phones: the second undo is rejected');
+  st = replay([E('cash.add', { entry: { id: 'K', kind: 'in', amountCents: 100, account: 'cash', date: '2026-03-01' } }, { seq: 1 }), E('cash.delete', { id: 'K' }, { seq: 2, device: 'B' }), E('cash.edit', { id: 'K', patch: { amountCents: 5 } }, { seq: 3, id: 'ev-cedit' })]);
+  eq(rejectedOf(st), [['ev-cedit', 'missing']], 'editing a money entry deleted on another phone is rejected');
+  const edits = (sa, sb) => replay([showEv('S', { seq: 1 }), buyEv('C', 'S', 1000, { seq: 2 }), E('card.edit', { cardId: 'C', patch: { costCents: 1100 } }, { seq: sa }), E('card.edit', { cardId: 'C', patch: { costCents: 1200 } }, { seq: sb, device: 'B' })]).cards.get('C').costCents;
+  eq([edits(3, 4), edits(4, 3)], [1200, 1100], 'two phones correcting the same field: the higher seq wins');
+});
+
+test('6b. Malformed events are rejected, never thrown', ['events'], async () => {
+  const good = [
+    { id: 'g1', type: 'show.create', data: { id: 'S', name: 'Show', date: '2026-03-01' }, at: 1, seq: 1 },
+    { id: 'g2', type: 'card.buy', data: { card: { id: 'C', name: 'Card', buyShowId: 'S', costCents: 1000 } }, at: 2, seq: 2 },
+    { id: 'g3', type: 'card.sell', data: { cardId: 'C', sale: { id: 'sale', showId: 'S', priceCents: 1500 } }, at: 3, seq: 3 },
+    { id: 'g4', type: 'cash.add', data: { entry: { id: 'K', kind: 'in', amountCents: 100, account: 'cash', date: '2026-03-01' } }, at: 4, seq: 4 },
+    { id: 'g5', type: 'card.buy', data: { card: { id: 'D', name: 'Other', buyShowId: 'S', costCents: 500 } }, at: 5, seq: 5 },
+  ];
+  const trailing = { id: 'zz-trailing', type: 'person.add', data: { id: 'P', name: 'After' }, at: 99, seq: 1000 };
+  const reference = stateJSON(replay([...good, trailing]));
+  const ev = (id, type, data, extra = {}) => ({ id, type, data, at: 10, seq: 10, ...extra });
+  const show = (date, name = 'S2') => ({ id: 'S2', name, date });
+  const card = (o) => ({ card: { id: 'N', name: 'New', buyShowId: 'S', costCents: 100, ...o } });
+  const sale = (o) => ({ cardId: 'D', sale: { id: 'sx', showId: 'S', priceCents: 100, ...o } });
+  const cash = (o) => ({ entry: { id: 'K2', kind: 'in', amountCents: 100, account: 'cash', date: '2026-03-01', ...o } });
+  const trade = (o) => ({ trade: { id: 'T', showId: 'S', cashCents: 0, gives: [{ cardId: 'D', valueCents: 100 }], gets: [{ valueCents: 100, card: { id: 'E', name: 'E' } }], ...o } });
+  const cases = [
+    ['no data', { id: 'b', type: 'show.create', at: 10, seq: 10 }],
+    ['data is null', ev('b', 'show.create', null)],
+    ['data is an array', ev('b', 'show.create', [])],
+    ['data is a string', ev('b', 'show.create', 'S2')],
+    ['no id', { type: 'show.create', data: show('2026-03-02'), at: 10, seq: 10 }],
+    ['empty id', ev('', 'show.create', show('2026-03-02'))],
+    ['101-character id', ev('x'.repeat(101), 'show.create', show('2026-03-02'))],
+    ['type is a number', ev('b', 42, show('2026-03-02'))],
+    ['timestamp is text', ev('b', 'show.create', show('2026-03-02'), { at: 'yesterday' })],
+    ['timestamp missing', { id: 'b', type: 'show.create', data: show('2026-03-02'), seq: 10 }],
+    ['date as 03/02/2026', ev('b', 'show.create', show('03/02/2026'))],
+    ['date as 2026-3-2', ev('b', 'show.create', show('2026-3-2'))],
+    ['empty date', ev('b', 'show.create', show(''))],
+    ['date as a number', ev('b', 'show.create', show(20260302))],
+    ['impossible calendar date 2026-13-45', ev('b', 'show.create', show('2026-13-45'))],
+    ['blank show name', ev('b', 'show.create', show('2026-03-02', '   '))],
+    ['121-character show name', ev('b', 'show.create', show('2026-03-02', 'x'.repeat(121)))],
+    ['negative cost', ev('b', 'card.buy', card({ costCents: -100 }))],
+    ['fractional cost', ev('b', 'card.buy', card({ costCents: 10.5 }))],
+    ['cost as text', ev('b', 'card.buy', card({ costCents: '100' }))],
+    ['unknown payment', ev('b', 'card.buy', card({ payment: 'bitcoin' }))],
+    ['card without a name', ev('b', 'card.buy', card({ name: undefined }))],
+    ['card is null', ev('b', 'card.buy', { card: null })],
+    ['comp % of 0', ev('b', 'card.buy', card({ compSource: 'pct', compPct: 0 }))],
+    ['unknown comp source', ev('b', 'card.buy', card({ compSource: 'magic' }))],
+    ['purchase at a missing show', ev('b', 'card.buy', card({ buyShowId: 'nope' })), 'missing'],
+    ['negative sale price', ev('b', 'card.sell', sale({ priceCents: -1 }))],
+    ['negative fees', ev('b', 'card.sell', sale({ feesCents: -1 }))],
+    ['shipping as text', ev('b', 'card.sell', sale({ shippingCents: 'x' }))],
+    ['sale without an id', ev('b', 'card.sell', sale({ id: undefined }))],
+    ['sale missing', ev('b', 'card.sell', { cardId: 'D' })],
+    ['sale "paid" by trade', ev('b', 'card.sell', sale({ payment: 'trade' }))],
+    ['negative cost correction', ev('b', 'card.edit', { cardId: 'C', patch: { costCents: -1 }, text: 'x' })],
+    ['valid rename + invalid cost in one edit', ev('b', 'card.edit', { cardId: 'C', patch: { name: 'Renamed', costCents: -5 }, text: 'x' })],
+    ['patch is a string', ev('b', 'card.edit', { cardId: 'C', patch: 'oops' })],
+    ['negative sale price correction', ev('b', 'card.edit', { cardId: 'C', patch: {}, salePatch: { saleId: 'sale', priceCents: -1 }, text: 'x' })],
+    ['$0 money entry', ev('b', 'cash.add', cash({ amountCents: 0 }))],
+    ['negative money entry', ev('b', 'cash.add', cash({ amountCents: -500 }))],
+    ['fractional money entry', ev('b', 'cash.add', cash({ amountCents: 1.5 }))],
+    ['unknown account', ev('b', 'cash.add', cash({ account: 'crypto' }))],
+    ['unknown kind', ev('b', 'cash.add', cash({ kind: 'gift' }))],
+    ['move to the same account', ev('b', 'cash.add', cash({ kind: 'move', toAccount: 'cash' }))],
+    ['move with no destination', ev('b', 'cash.add', cash({ kind: 'move' }))],
+    ['entry date "today"', ev('b', 'cash.add', cash({ date: 'today' }))],
+    ['entry missing', ev('b', 'cash.add', {})],
+    ['negative amount edit', ev('b', 'cash.edit', { id: 'K', patch: { amountCents: -1 } })],
+    ['negative cash brought', ev('b', 'show.cash', { showId: 'S', broughtCents: -5 })],
+    ['cash brought as text', ev('b', 'show.cash', { showId: 'S', broughtCents: '5' })],
+    ['negative count', ev('b', 'show.count', { showId: 'S', countedCents: -5 })],
+    ['fractional trade cash', ev('b', 'trade.make', trade({ cashCents: 1.5 }))],
+    ['trade gives is not a list', ev('b', 'trade.make', trade({ gives: 'D' }))],
+    ['trade missing', ev('b', 'trade.make', {})],
+    ['negative trade value', ev('b', 'trade.make', trade({ gives: [{ cardId: 'D', valueCents: -100 }], cashCents: 200 }))],
+    ['traded-in card without a name', ev('b', 'trade.make', trade({ gets: [{ valueCents: 100, card: { id: 'E' } }] }))],
+    ['blank person name', ev('b', 'person.add', { id: 'P2', name: '' })],
+  ];
+  let rejectedAlone = 0;
+  for (const [label, bad, code = 'invalid'] of cases) {
+    let st = null, threw = null;
+    try { st = replay([...good, bad, trailing]); } catch (e) { threw = e; }
+    const got = threw ? 'threw ' + String(threw) : rejectedOf(st).map((r) => r[1]);
+    const clean = st && st.rejected.length === 1 && st.rejected[0].event === bad && st.rejected[0].code === code;
+    const unchanged = st && stateJSON({ ...st, rejected: [] }) === reference;
+    if (clean) rejectedAlone++;
+    ok(!threw && clean && unchanged, `${label} → rejected '${code}', nothing changed, later events still apply`, unchanged === false ? { codes: got, changed: true } : got);
+  }
+  let threw = null, st = null;
+  try { st = replay([...good, ...cases.map((c) => c[1]), trailing]); } catch (e) { threw = e; }
+  ok(!threw && st.rejected.length === rejectedAlone && st.people.has('P'), `all ${cases.length} bad events in one replay: no exception, the same ones rejected, later events still apply`, threw ? String(threw) : st.rejected.length);
+});
+
+// =====================================================================================
+// 7. applySynced, prepareForLedger, eraseLocalLedger
+// =====================================================================================
+test('7. Sync merge (applySynced), prepareForLedger, eraseLocalLedger', ['store', 'events', 'ledger'], async () => {
+  await freshStore();
+  const deviceId = store.meta.deviceId;
+  ok(typeof deviceId === 'string' && deviceId.length > 0, 'this phone has a device id', deviceId);
+  const show = await store.createShow({ name: 'Sync show', date: '2026-06-01' });
+  const cardId = uid();
+  await store.buyCard({ id: cardId, name: 'Synced card', buyShowId: show.id, costCents: 10000 });
+  const [e1, e2] = store.events;
+  eq(store.events.map((e) => [e.seq, e.device]), [[null, deviceId], [null, deviceId]], 'new events start unnumbered and carry this phone’s id');
+  eq([store.pendingCount(), store.pendingEvents().map((e) => e.id)], [2, [e1.id, e2.id]], 'two pending events, in the order made');
+  const changed = await store.applySynced({ seqById: new Map([[e1.id, 1], [e2.id, 2], ['not-ours', 99]]), metaUpdates: { syncCursor: 2 } });
+  eq([changed, store.events.map((e) => e.seq), store.pendingCount(), store.meta.syncCursor], [2, [1, 2], 0, 2], 'seqs assigned; nothing pending; cursor 2');
+  let db = await store.ledger.loadAll();
+  eq(db.events.map((e) => [e.id, e.seq]).sort(), [[e1.id, 1], [e2.id, 2]].sort(), 'seqs saved to the database');
+  eq(db.meta.syncCursor, 2, 'cursor saved in the same call');
+  ok(db.events.every((e) => !('_saving' in e)), 'no in-memory flags saved');
+
+  const sellB = { id: 'B-sell-1', type: 'card.sell', data: { cardId, sale: { id: 'B-sale-1', showId: show.id, priceCents: 15000, feesCents: 0, shippingCents: 0, soldBy: null, payment: 'cash' } }, at: Date.now(), device: 'phone-B', author: null, seq: 3 };
+  const showB = { id: 'B-show-1', type: 'show.create', data: { id: 'B-show', name: 'Phone B show', date: '2026-06-02' }, at: Date.now(), device: 'phone-B', author: null, seq: 4 };
+  const echo = { ...stripEv(e1), data: { ...e1.data, name: 'TAMPERED' }, seq: 1 };
+  const n0 = store.events.length;
+  await store.applySynced({ incoming: [sellB, echo, showB, sellB], metaUpdates: { syncCursor: 4 } });
+  eq([store.events.length - n0, store.events.filter((e) => e.id === sellB.id).length], [2, 1], 'two new events merged; duplicates by id are not added twice');
+  eq(store.showsById.get(show.id).name, 'Sync show', 'an incoming copy of an event we already have doesn’t replace it');
+  eq([store.cardsById.get(cardId).sale && store.cardsById.get(cardId).sale.id, store.showsById.has('B-show')], ['B-sale-1', true], 'phone B’s sale and show are applied');
+  db = await store.ledger.loadAll();
+  const sb = db.events.find((e) => e.id === sellB.id);
+  eq([db.events.length, db.meta.syncCursor, sb && sb.seq, sb && sb.device], [n0 + 2, 4, 3, 'phone-B'], 'merged events and cursor saved together');
+
+  const cashRes = await store.addCash({ kind: 'in', amountCents: 7000, account: 'cash', date: '2026-06-01' });
+  const pend = store.events[store.events.length - 1];
+  const pendLocal = pend.local;
+  eq(pend.seq, null, 'a new local event is pending');
+  await store.applySynced({ incoming: [{ ...stripEv(pend), data: { entry: { ...pend.data.entry, amountCents: 1 } }, seq: 5, local: 0 }], metaUpdates: { syncCursor: 5 } });
+  eq([store.events.filter((e) => e.id === pend.id).length, pend.seq, pend.local, store.state.cash.get(cashRes.id).amountCents], [1, 5, pendLocal, 7000], 'an incoming copy of our pending event only sets its seq');
+
+  const c2 = uid();
+  await store.buyCard({ id: c2, name: 'Contested card', buyShowId: show.id, costCents: 5000 });
+  await store.applySynced({ seqById: new Map([[store.events[store.events.length - 1].id, 6]]) });
+  await store.sellCard(c2, { showId: show.id, priceCents: 9000 });
+  const mySale = store.events[store.events.length - 1];
+  eq(store.cardsById.get(c2).sale.priceCents, 9000, 'sold here (not yet synced)');
+  const theirSale = { id: 'B-sell-2', type: 'card.sell', data: { cardId: c2, sale: { id: 'B-sale-2', showId: show.id, priceCents: 12000, soldBy: null, payment: 'digital' } }, at: Date.now() - 60000, device: 'phone-B', author: null, seq: 7 };
+  await store.applySynced({ incoming: [theirSale], metaUpdates: { syncCursor: 7 } });
+  eq(store.cardsById.get(c2).sale.id, 'B-sale-2', 'the sale the server numbered first wins');
+  eq(rejectedOf(store.state), [[mySale.id, 'already_sold']], 'our sale is set aside as a sync issue');
+  eq(store.issues.length, 1, 'listed under sync issues');
+  checkBalanced('After a sync conflict');
+  await store.dismissIssues([mySale.id]);
+  eq([store.issues.length, store.state.rejected.length], [0, 1], 'dismissing hides the issue but keeps the event');
+
+  const snap = stateJSON(store.state);
+  const seqs = JSON.stringify(store.events.map((e) => [e.id, e.seq]).sort());
+  await reopen();
+  eq(JSON.stringify(store.events.map((e) => [e.id, e.seq]).sort()), seqs, 'every seq survived a reopen');
+  eq([stateJSON(store.state) === snap, store.meta.syncCursor, store.issues.length, store.meta.deviceId], [true, 7, 0, deviceId], 'state, cursor, dismissed issues and device id survive a reopen');
+  const sw = await caught(() => store.applySynced({ incoming: [] }, { ledger: {} }));
+  ok(sw && sw.message === 'ledger-switched', 'applySynced refuses to write into a ledger that was switched', errInfo(sw));
+
+  await store.ledger.putImage({ id: 'img-up', kind: 'photo', full: new Blob([IMG], { type: 'image/png' }), thumb: null, uploaded: true });
+  const order = orderEvents(store.events).map((e) => e.id);
+  const before = stateJSON(store.state);
+  await store.prepareForLedger();
+  ok(store.events.every((e) => e.seq === null), 'prepareForLedger: every event is pending again', store.events.map((e) => e.seq));
+  eq(store.events.map((e) => e.id), order, 'events kept in replay order');
+  eq(store.events.map((e) => e.local), order.map((_, i) => i + 1), 'local numbers renumbered 1…n in replay order');
+  eq([store.localCounter, store.meta.syncCursor, store.meta.syncBlocked], [order.length, 0, []], 'local counter n, cursor 0, nothing blocked');
+  eq(stateJSON(store.state), before, 'state unchanged (same totals, same sync issue)');
+  db = await store.ledger.loadAll();
+  eq([db.events.every((e) => e.seq === null), db.events.map((e) => [e.id, e.local]).sort((a, b) => a[1] - b[1]).map((x) => x[0]), db.meta.syncCursor], [true, order, 0], 'all of that saved');
+  eq((await store.ledger.listImages()).find((i) => i.id === 'img-up').uploaded, false, 'images marked as not uploaded yet');
+  await store.addCash({ kind: 'in', amountCents: 1, account: 'cash', date: '2026-06-01' });
+  eq(store.events[store.events.length - 1].local, order.length + 1, 'the next event continues the numbering');
+  const afterPrep = stateJSON(store.state);
+  await reopen();
+  eq(stateJSON(store.state), afterPrep, 'same state after reopening');
+
+  const pid = await store.addPerson('Me');
+  await store.setMyPerson(pid);
+  const syncMeta = { enabled: false, url: 'https://example.invalid', key: 'k', code: 'ABCD', name: 'Shop' };
+  await store.setMeta('sync', syncMeta);
+  await store.eraseLocalLedger();
+  eq([store.events.length, store.shows.length, store.cards.length, store.state.cash.size, store.people.length], [0, 0, 0, 0, 0], 'eraseLocalLedger: ledger empty');
+  eq((await store.ledger.getImageKeys()).length, 0, 'images erased');
+  eq([store.meta.deviceId, store.meta.myPersonId, store.meta.sync, store.meta.syncCursor, store.meta.activeShowId], [deviceId, pid, syncMeta, 0, null], 'device id, who uses this phone and sync settings kept; cursor reset');
+  await reopen();
+  eq([store.events.length, store.meta.deviceId, store.meta.myPersonId, bs().total], [0, deviceId, pid, 0], 'still empty after reopening, phone settings kept');
+});
+
+test('7b. Money-entry edits replay the same on every phone', ['store', 'events'], async () => {
+  await freshStore();
+  const S = await store.createShow({ name: 'Wire show', date: '2026-06-03' });
+  const { id } = await store.addCash({ kind: 'expense', amountCents: 2500, account: 'cash', date: '2026-06-03', showId: S.id, note: 'Table fee' });
+  await store.editCash(id, { amountCents: 3000, showId: undefined, note: undefined });
+  const here = stateJSON(store.state), hereEntry = store.state.cash.get(id);
+  const there = stateJSON(replay(JSON.parse(JSON.stringify(store.events.map(stripEv)))));
+  ok(here === there, 'an editCash patch with an undefined field gives the same result after the JSON sync wire (which drops undefined)',
+    { here: hereEntry, there: replay(JSON.parse(JSON.stringify(store.events.map(stripEv)))).cash.get(id) });
+  await store.restoreBackup(JSON.parse(await (await store.exportBackup()).text()));
+  ok(stateJSON(store.state) === here, 'and a backup of this ledger restores to the same state',
+    { before: [hereEntry.showId, hereEntry.note], restored: [store.state.cash.get(id).showId, store.state.cash.get(id).note] });
+});
+
+// =====================================================================================
+// 8. Persistence
+// =====================================================================================
+test('8. Persistence', ['store', 'ledger'], async () => {
+  await freshStore();
+  await buildRich();
+  checkBalanced('Rich ledger');
+  const snap = { bs: JSON.stringify(bs()), cards: JSON.stringify([...store.cards].sort(byId)), state: stateJSON(store.state), shows: store.shows.map((s) => s.id) };
+  const maxLocal = store.localCounter;
+  eq(maxLocal, store.events.length, 'local counter = number of events');
+  await reopen();
+  eq(JSON.stringify(bs()), snap.bs, 'businessSummary identical after reopening');
+  eq(JSON.stringify([...store.cards].sort(byId)), snap.cards, 'card list identical');
+  eq(stateJSON(store.state), snap.state, 'whole state identical');
+  eq(store.shows.map((s) => s.id), snap.shows, 'show order identical');
+  eq(store.localCounter, maxLocal, 'local counter restored');
+  await store.addCash({ kind: 'in', amountCents: 100, account: 'cash', date: '2026-03-20' });
+  eq(store.events[store.events.length - 1].local, maxLocal + 1, 'the next event continues from the highest local number');
+  await reopen();
+  eq(store.localCounter, maxLocal + 1, 'and keeps increasing across reopen');
+  const locals = store.events.map((e) => e.local);
+  eq(new Set(locals).size, locals.length, 'no two events share a local number');
+});
+
+// =====================================================================================
+// 9. Migration from v1
+// =====================================================================================
+test('9a. Migration: legacyToEvents on a v1 ledger', ['events', 'ledger'], async () => {
+  const V = v1Data();
+  const evs = legacyToEvents(V);
+  const count = (t) => evs.filter((e) => e.type === t).length;
+  eq([count('show.create'), count('card.buy'), count('card.sell'), evs.length], [2, 4, 2, 8], 'one event per show, per card, per current sale');
+  ok(evs.every((e) => e.seq === null), 'migrated events are unnumbered');
+  eq(evs.map((e) => e.local), evs.map((_, i) => i + 1), 'numbered 1…n locally');
+  eq(new Set(evs.map((e) => e.id)).size, evs.length, 'unique ids');
+  eq(legacyToEvents(v1Data()).map((e) => e.id), evs.map((e) => e.id), 'the same ids every time (a repeated migration can’t duplicate)');
+  eq(evs[0].data.id, 'v1-h', 'oldest show first');
+  const st = replay(evs);
+  eq(st.rejected.length, 0, 'every migrated event replays cleanly');
+  const cards = [...st.cards.values()];
+  for (const s of V.shows) eq(showTotals(cards, s.id), showTotals(V.cards, s.id), `${s.name}: totals identical to v1`);
+  eq(overallTotals(cards), overallTotals(V.cards), 'overall totals identical to v1');
+  eq([showTotals(cards, 'v1-p').profit, showTotals(cards, 'v1-h').spent], [32700, 140000], 'Philly profit $327, Harrisburg spent $1,400');
+  for (const c of V.cards) {
+    const m = st.cards.get(c.id);
+    eq(m && [m.buyAt, m.sale ? m.sale.at : null, m.costCents, m.buyShowId, m.sale ? [m.sale.showId, m.sale.priceCents, m.sale.feesCents, m.sale.shippingCents] : null],
+      [c.buyAt, c.sale ? c.sale.at : null, c.costCents, c.buyShowId, c.sale ? [c.sale.showId, c.sale.priceCents, c.sale.feesCents, c.sale.shippingCents] : null], `${c.id}: purchase time, sale time and amounts preserved`);
+    eq(m && m.log.map((l) => [l.at, l.type, l.text]), c.log.map((l) => [l.at, l.type, l.text]), `${c.id}: history log preserved`);
+  }
+  eq([st.cards.get('v1-allen').photoId, st.cards.get('v1-mahomes').refImage && st.cards.get('v1-mahomes').refImage.url, compValueOf(st.cards.get('v1-allen'))], ['v1-img', 'https://example.com/m.jpg', 100000], 'photo, reference image and comp preserved');
+  eq(cardHistory(st.cards.get('v1-allen')).map((h) => h.type), ['buy', 'sell'], 'Allen history: buy, sell');
+  eq(cardHistory(st.cards.get('v1-luka')).map((h) => [h.type, h.text || '']), [['buy', ''], ['past-sale', 'Sold at Harrisburg for $420'], ['undo-sale', 'Sale undone (was $420 at Harrisburg, $5 costs)']], 'Luka history keeps the undone sale');
+  eq(cardHistory(st.cards.get('v1-resold')).map((h) => h.type), ['buy', 'past-sale', 'undo-sale', 'sell'], 'a re-sold card keeps the earlier sale and the current one');
+  eq(cardHistory(st.cards.get('v1-mahomes')).map((h) => h.type), ['buy', 'edit'], 'corrections kept');
+  eq([st.shows.get('v1-h').createdAt, st.shows.get('v1-p').name, st.shows.get('v1-p').date], [V.T, 'Philly', '2024-03-16'], 'shows keep name, date and creation time');
+  ok(businessSummary(st).balanced, 'migrated books balance', businessSummary(st));
+  eq(replay(legacyToEvents({ shows: [{ id: 'x', name: 'X', date: '2024-01-05' }], cards: [] })).rejected.length, 0, 'a v1 show with no createdAt still migrates');
+});
+
+test('9b. Migration: a real v1 IndexedDB database upgrades to v2', ['store', 'events', 'ledger'], async () => {
+  if (store.ledger) store.ledger.close();
+  await deleteDatabase('test');
+  const V = v1Data();
+  const db1 = await new Promise((resolve, reject) => {
+    const r = indexedDB.open('show-ledger-test', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('shows', { keyPath: 'id' }); d.createObjectStore('cards', { keyPath: 'id' });
+      d.createObjectStore('images', { keyPath: 'id' }); d.createObjectStore('meta', { keyPath: 'key' });
+    };
+    r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); r.onblocked = () => reject(new Error('v1 open blocked'));
+  });
+  await new Promise((resolve, reject) => {
+    const tx = db1.transaction(['shows', 'cards', 'images', 'meta'], 'readwrite');
+    for (const s of V.shows) tx.objectStore('shows').put(s);
+    for (const c of V.cards) tx.objectStore('cards').put(c);
+    tx.objectStore('images').put({ id: 'v1-img', kind: 'photo', createdAt: Date.now() - 30 * DAY, full: { type: 'image/png', data: IMG.slice().buffer }, thumb: { type: 'image/png', data: IMG2.slice().buffer } });
+    tx.objectStore('meta').put({ key: 'activeShowId', value: 'v1-p' });
+    tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error);
+  });
+  db1.close();
+  eq(db1.version, 1, 'a v1 database was created');
+  await store.open('test');
+  eq(store.ledger.db.version, 2, 'opened as v2');
+  eq([...store.ledger.db.objectStoreNames].sort(), ['events', 'images', 'meta'], 'old shows/cards stores removed, events store added');
+  const expected = legacyToEvents(V);
+  eq(store.events.map((e) => e.id).sort(), expected.map((e) => e.id).sort(), 'one event per show, purchase and current sale');
+  eq(store.state.rejected.length, 0, 'every migrated event replays cleanly');
+  eq(stateJSON(store.state), stateJSON(replay(expected)), 'state equals the pure migration');
+  for (const s of V.shows) eq(showTotals(store.cards, s.id), showTotals(V.cards, s.id), `${s.name}: totals unchanged by the upgrade`);
+  eq(overallTotals(store.cards), overallTotals(V.cards), 'overall totals unchanged');
+  eq([store.meta.activeShowId, store.activeShow && store.activeShow.id], ['v1-p', 'v1-p'], 'active show kept');
+  ok(typeof store.meta.deviceId === 'string' && store.meta.deviceId.length > 0, 'device id assigned after the upgrade');
+  await sleep(100); // let the background image cleanup run
+  eq([await bytesOf('v1-img'), await bytesOf('v1-img', 'thumb')], [[...IMG], [...IMG2]], 'the (old, but used) photo is kept byte for byte');
+  checkBalanced('Migrated ledger');
+  const n = store.events.length, st = stateJSON(store.state);
+  await reopen();
+  eq([store.events.length, stateJSON(store.state) === st], [n, true], 'reopening doesn’t migrate again');
+  await store.addCash({ kind: 'in', amountCents: 100, account: 'cash', date: '2024-03-20' });
+  eq(store.events[store.events.length - 1].local, expected.length + 1, 'new events are numbered after the migrated ones');
+});
+
+// =====================================================================================
+// 10. Backup
+// =====================================================================================
+test('10. Backup and restore', ['store', 'events', 'ledger'], async () => {
+  await freshStore();
+  const R = await buildRich();
+  const firstIds = store.events.slice(0, 5).map((e) => e.id);
+  await store.applySynced({
+    seqById: new Map(firstIds.map((id, i) => [id, i + 1])),
+    incoming: [{ id: 'B-cash', type: 'cash.add', data: { entry: { id: 'B-cash-1', kind: 'in', amountCents: 25000, account: 'digital', date: '2026-03-15', note: 'from B' } }, at: Date.now(), device: 'phone-B', author: null, seq: 6 }],
+    metaUpdates: { syncCursor: 6 },
+  });
+  await store.setActiveShow(R.P.id);
+  const snap = stateJSON(store.state), money = JSON.stringify(bs());
+  const imgIds = [...store.referencedImageIds()].sort();
+  eq(imgIds.length, 2, 'the ledger has a photo and a stored reference image');
+  const imgBytes = {};
+  for (const id of imgIds) imgBytes[id] = [await bytesOf(id, 'full'), await bytesOf(id, 'thumb')];
+  const blob = await store.exportBackup();
+  ok(blob instanceof Blob && blob.type === 'application/json', 'the backup is a JSON file (Blob)');
+  const text = await blob.text();
+  let data = null; try { data = JSON.parse(text); } catch (e) { /* reported below */ }
+  ok(!!data, 'the backup is valid JSON');
+  if (!data) return;
+  eq([data.app, data.version, data.mode, data.events.length, data.images.length, data.meta.activeShowId], ['show-ledger', 2, 'real', store.events.length, 2, R.P.id], 'backup header, events, images and active show');
+  ok(data.events.every((e) => !('_saving' in e)), 'no in-memory flags in the file');
+  eq(store.validateBackup(data), { shows: 2, cards: store.cards.length, images: 2, skipped: 0 }, 'validateBackup counts shows, cards, images');
+
+  store.ledger.close(); await deleteDatabase('test'); await store.open('test');
+  eq(store.events.length, 0, 'a fresh, empty database');
+  const freshDevice = store.meta.deviceId;
+  await store.restoreBackup(JSON.parse(text));
+  eq(stateJSON(store.state), snap, 'restored ledger is identical (shows, cards, money, trades, people)');
+  eq(JSON.stringify(bs()), money, 'restored totals identical');
+  ok(store.events.length === data.events.length && store.events.every((e) => e.seq === null), 'restored events all have seq null', store.events.map((e) => e.seq));
+  for (const id of imgIds) eq([await bytesOf(id, 'full'), await bytesOf(id, 'thumb')], imgBytes[id], `image ${id.slice(0, 14)}… round-trips byte for byte`);
+  eq([store.meta.activeShowId, store.meta.deviceId], [R.P.id, freshDevice], 'active show restored; this phone keeps its own device id');
+  await reopen();
+  eq(stateJSON(store.state), snap, 'still identical after reopening');
+
+  const V = v1Data();
+  const v1b = { app: 'show-ledger', version: 1, mode: 'real', exportedAt: '2024-03-20T00:00:00Z', shows: V.shows, cards: V.cards,
+    images: [{ id: 'v1-img', kind: 'photo', full: { type: 'image/png', data: b64(IMG) }, thumb: { type: 'image/png', data: b64(IMG2) } }], meta: { activeShowId: 'v1-p' } };
+  eq(store.validateBackup(v1b), { shows: 2, cards: 4, images: 1, skipped: 0 }, 'a v1 backup validates');
+  await store.restoreBackup(JSON.parse(JSON.stringify(v1b)));
+  eq(stateJSON(store.state), stateJSON(replay(legacyToEvents(V))), 'a v1 backup restores through the migration');
+  for (const s of V.shows) eq(showTotals(store.cards, s.id), showTotals(V.cards, s.id), `v1 backup: ${s.name} totals identical`);
+  eq([await bytesOf('v1-img'), store.meta.activeShowId], [[...IMG], 'v1-p'], 'v1 backup image and active show restored');
+
+  const guard = async (label, fn, re) => {
+    const evBefore = (await dbEvents()).length, st = stateJSON(store.state);
+    const e = await caught(fn);
+    ok(!!e && re.test(e.message), label, errInfo(e));
+    ok((await dbEvents()).length === evBefore && stateJSON(store.state) === st, label + ' — ledger untouched');
+  };
+  await guard('a demo backup is refused by the real ledger', () => store.restoreBackup({ ...data, mode: 'demo' }), /demo backup/);
+  await guard('validateBackup refuses it too', () => store.validateBackup({ ...data, mode: 'demo' }), /demo backup/);
+  // The other way round is checked without opening the demo database: only the store's mode flag is switched.
+  store.mode = 'demo';
+  try { await guard('a real backup is refused by the demo ledger', () => store.restoreBackup(data), /real ledger/); }
+  finally { store.mode = 'test'; }
+  const cases = [
+    ['not an object', null, /Nothing was changed/],
+    ['not a Show Ledger file', { app: 'other', version: 2, mode: 'real', events: [] }, /Nothing was changed/],
+    ['events missing', { app: 'show-ledger', version: 2, mode: 'real' }, /Nothing was changed/],
+    ['an event without an id', { ...data, events: [...data.events, { type: 'show.create', data: {}, at: 1 }] }, /Nothing was changed/],
+    ['an event without data', { ...data, events: [...data.events, { id: 'x', type: 'show.create', at: 1 }] }, /Nothing was changed/],
+    ['an event with a bad timestamp', { ...data, events: [...data.events, { id: 'x', type: 'show.create', data: {}, at: 'soon' }] }, /Nothing was changed/],
+    ['an image without an id', { ...data, images: [{ kind: 'photo' }] }, /Nothing was changed/],
+    ['nothing readable', { app: 'show-ledger', version: 2, mode: 'real', events: [{ id: 'x', type: 'show.create', data: {}, at: 1 }] }, /Nothing was changed/],
+    ['a v1 file without cards', { app: 'show-ledger', version: 1, mode: 'real', shows: [] }, /Nothing was changed/],
+    ['an image that isn’t base64', { ...data, images: [{ id: 'bad', kind: 'photo', full: { type: 'image/png', data: '***' }, thumb: null }] }, /./],
+  ];
+  for (const [label, bad, re] of cases) await guard(`malformed backup (${label}) is refused`, () => store.restoreBackup(bad), re);
+  const st0 = stateJSON(store.state), n0 = (await dbEvents()).length;
+  const txErr = await caught(() => store.ledger.replaceAll({ events: [stripEv(store.events[0]), { nokey: true }], images: [], meta: {} }));
+  ok(txErr !== null, 'a failing write inside the restore transaction throws', errInfo(txErr));
+  await store.reload();
+  eq([stateJSON(store.state) === st0, (await dbEvents()).length], [true, n0], 'and rolls back — nothing was wiped');
+});
+
+// =====================================================================================
+// 11. CSV
+// =====================================================================================
+test('11. CSV export', ['store', 'ledger'], async () => {
+  await freshStore();
+  const alex = await store.addPerson('Alex'), jordan = await store.addPerson('Jordan'), evilP = await store.addPerson('@cmd');
+  const H = await store.createShow({ name: 'Harrisburg', date: '2026-03-01', cashBroughtCents: 100000 });
+  const P = await store.createShow({ name: 'Philly', date: '2026-03-15' });
+  const EV = await store.createShow({ name: '+SUM(A1:A9)', date: '2026-03-20' });
+  const allen = uid(), unsold = uid(), loss = uid(), evil = uid();
+  await store.buyCard({ id: allen, name: '2021 Prizm Josh Allen Silver PSA 10', buyShowId: H.id, costCents: 80000, compSource: 'pct', compPct: 80, boughtBy: alex, notes: 'a,"b"\nline 2' });
+  await sleep(3);
+  await store.sellCard(allen, { showId: P.id, priceCents: 105000, feesCents: 2000, soldBy: jordan });
+  await store.buyCard({ id: unsold, name: 'Unsold Mahomes', buyShowId: P.id, costCents: 30000, payment: 'digital' });
+  await store.buyCard({ id: loss, name: 'Luka loss', buyShowId: P.id, costCents: 50000 });
+  await store.sellCard(loss, { showId: P.id, priceCents: 42000, shippingCents: 500, soldBy: evilP, payment: 'digital' });
+  await store.buyCard({ id: evil, name: '=HYPERLINK("http://evil.example","click")', buyShowId: EV.id, costCents: 100, notes: '-2+3', boughtBy: evilP });
+  const csv = toCSV(store.cards, store.showsById, store.peopleById);
+  ok(csv.endsWith('\r\n') && csv.split('\r\n').length === store.cards.length + 2, 'rows end with CRLF (newlines inside quoted notes don’t split rows)', csv.split('\r\n').length);
+  const rows = parseCSV(csv);
+  const header = rows[0];
+  for (const h of ['Purchase show', 'Sale show', 'Cost', 'Sale price', 'Fees', 'Profit', 'Bought by', 'Sold by']) ok(header.includes(h), `header includes "${h}"`, header);
+  eq(header, CSV_HEADERS, 'header matches CSV_HEADERS');
+  eq(rows.length, store.cards.length + 1, 'one row per card');
+  ok(rows.every((r) => r.length === header.length), 'every row has every column', rows.map((r) => r.length));
+  const col = (row, name) => row[header.indexOf(name)];
+  const rowOf = (needle) => rows.find((r) => r[0].includes(needle));
+  const A = rowOf('Josh Allen');
+  eq(A && ['Status', 'Purchase show', 'Purchase show date', 'Cost', 'Bought by', 'Paid with', 'Est. comp', 'Paid % of comp', 'Sale show', 'Sale show date', 'Sale price', 'Fees', 'Shipping', 'Selling costs', 'Profit', 'Sold by', 'Sale paid with'].map((h) => col(A, h)),
+    ['Sold', 'Harrisburg', '2026-03-01', '800.00', 'Alex', 'Cash', '1000.00', '80', 'Philly', '2026-03-15', '1050.00', '20.00', '0.00', '20.00', '230.00', 'Jordan', 'Cash'], 'the $230 example row');
+  eq(A && col(A, 'Notes'), 'a,"b"\nline 2', 'notes with commas, quotes and a newline survive');
+  const U = rowOf('Unsold Mahomes');
+  eq(U && ['Status', 'Paid with', 'Sale show', 'Sale price', 'Profit', 'Sold by'].map((h) => col(U, h)), ['Available', 'Digital', '', '', '', ''], 'unsold row: Available, no sale columns');
+  const Lr = rowOf('Luka loss');
+  eq(Lr && ['Profit', 'Sold by', 'Sale paid with'].map((h) => col(Lr, h)), ['-85.00', "'@cmd", 'Digital'], 'loss row: −85.00; a person name starting with @ is neutralized');
+  const X = rows.find((r) => r[0].includes('HYPERLINK'));
+  eq(X && X[0], `'=HYPERLINK("http://evil.example","click")`, 'a card named =HYPERLINK(...) is exported as text, not a formula');
+  ok(csv.includes(`"'=HYPERLINK(""http://evil.example"",""click"")"`), 'and its quotes are escaped', csv.split('\r\n').find((l) => l.includes('HYPERLINK')));
+  eq(X && [col(X, 'Purchase show'), col(X, 'Notes'), col(X, 'Bought by')], ["'+SUM(A1:A9)", "'-2+3", "'@cmd"], 'show names, notes and people starting with + - @ are neutralized');
+  const textCols = ['Card', 'Purchase show', 'Sale show', 'Bought by', 'Sold by', 'Notes'];
+  ok(rows.slice(1).every((r) => textCols.every((h) => !/^[=+\-@]/.test(col(r, h)))), 'no free-text cell starts with = + - @');
+
+  await store.addCash({ kind: 'in', amountCents: 1000000, account: 'cash', date: '2026-02-01', note: 'Opening', personId: alex });
+  await store.addCash({ kind: 'expense', amountCents: 10000, account: 'cash', date: '2026-03-01', showId: H.id, note: 'Table fee', personId: jordan });
+  await store.addCash({ kind: 'out', amountCents: 5000, account: 'digital', date: '2026-03-02', note: 'Owner draw' });
+  await store.addCash({ kind: 'move', amountCents: 20000, account: 'cash', toAccount: 'digital', date: '2026-03-03', note: 'Deposit' });
+  await store.addCash({ kind: 'expense', amountCents: 300, account: 'cash', date: '2026-03-04', note: '=cmd|evil' });
+  eq(drawerFor(store.state, H.id).expected, 10000, 'Harrisburg drawer expected $100 ($1,000 − $800 − $100 fee)');
+  await store.countDrawer(H.id, 5000);
+  let m = parseCSV(toMoneyCSV(store.state));
+  eq(m[0], MONEY_CSV_HEADERS, 'money CSV header');
+  const find = (type, note) => m.find((r) => r[1] === type && (note === undefined || r[6] === note));
+  eq(find('Money added'), ['2026-02-01', 'Money added', 'Cash', '10000.00', '', 'Alex', 'Opening'], 'money added row');
+  eq(find('Expense', 'Table fee'), ['2026-03-01', 'Expense', 'Cash', '-100.00', 'Harrisburg', 'Jordan', 'Table fee'], 'expense row, tagged to its show');
+  eq(find('Money taken out'), ['2026-03-02', 'Money taken out', 'Bank & apps', '-50.00', '', '', 'Owner draw'], 'money taken out row');
+  eq(find('Moved'), ['2026-03-03', 'Moved', 'Cash → Bank & apps', '200.00', '', '', 'Deposit'], 'move row');
+  eq(find('Cash count short'), ['2026-03-01', 'Cash count short', 'Cash', '-50.00', 'Harrisburg', '', ''], 'the $50 short count is listed');
+  ok(!!find('Expense', "'=cmd|evil"), 'a note starting with = is neutralized', m.map((r) => r[6]));
+  ok(m.slice(1).every((r, i, a) => i === 0 || a[i - 1][0] <= r[0]), 'rows sorted by date', m.map((r) => r[0]));
+  await store.countDrawer(H.id, 12000);
+  m = parseCSV(toMoneyCSV(store.state));
+  eq(find('Cash count over'), ['2026-03-01', 'Cash count over', 'Cash', '20.00', 'Harrisburg', '', ''], 'a recount $20 over is listed as over');
+  ok(!find('Cash count short'), 'and the old short line is gone');
+});
+
+// =====================================================================================
+// Join links (sheets-more.js)
+// =====================================================================================
+test('Join link parsing (parseJoinText)', ['sheetsMore'], async () => {
+  const { parseJoinText } = mods.sheetsMore;
+  const LINK = 'https://x.netlify.app/#join=WVDZZUPAUXF6QXN8JVFWMASH&u=http%3A%2F%2F127.0.0.1%3A8743&k=sb_publishable_mock';
+  const want = { code: 'WVDZZUPAUXF6QXN8JVFWMASH', url: 'http://127.0.0.1:8743', key: 'sb_publishable_mock' };
+  eq(parseJoinText(LINK), want, 'the full join link → code, server url (decoded) and key');
+  eq(parseJoinText(LINK + ' tap this to join my shop'), want, 'a link followed by a space and more text still parses');
+  eq(parseJoinText('Join my shop:\n' + LINK + '\nsee you there'), want, 'a link with text before it and a line after it');
+  eq(parseJoinText(LINK.replace('WVDZZUPAUXF6QXN8JVFWMASH', 'wvdz-zupa-uxf6-qxn8-jvfw-mash')), want, 'a lowercase code with dashes is normalized');
+  eq(parseJoinText('WVDZZUPAUXF6QXN8JVFWMASH'), null, 'a bare code is not a link → null');
+  eq(parseJoinText('join=SHORT'), null, "'join=SHORT' → null");
+  eq([parseJoinText(''), parseJoinText(null), parseJoinText('https://x.netlify.app/')], [null, null, null], 'empty, null, or a link without join= → null');
+});
+
+// =====================================================================================
+// 12. Demo
+// =====================================================================================
+test('12. Demo ledger', ['demo', 'events', 'ledger', 'money'], async () => {
+  const demo = buildDemo();
+  const st = replay(demo.events);
+  eq([st.rejected.length, st.count], [0, demo.events.length], 'the demo replays with zero rejections');
+  const P = 'demo-show-philly', H = 'demo-show-harrisburg';
+  const dP = drawerFor(st, P);
+  eq([dP.expected, fmtMoney(dP.expected)], [447000, '$4,470'], 'Philly drawer expected $4,470');
+  eq(showTotals([...st.cards.values()], P).profit, 23000, 'Philly profit +$230');
+  const dH = drawerFor(st, H);
+  eq([dH.counted, dH.expected, dH.diff], [848000, 848000, 0], 'Harrisburg counted drawer matches exactly');
+  const B = businessSummary(st);
+  eq([B.total, fmtMoney(B.total), B.balanced], [1198000, '$11,980', true], 'business total $11,980 and balanced');
+  eq(B.total, B.cash + B.digital + B.inventoryCost, 'total = cash + digital + inventory');
+  eq([...st.people.values()].map((p) => [p.id, p.name]), [[DEMO_PEOPLE.alex, 'Alex'], [DEMO_PEOPLE.jordan, 'Jordan']], 'people Alex and Jordan exist');
+  const allen = st.cards.get('demo-card-allen');
+  eq([allen.buyShowId, allen.sale.showId, allen.boughtBy, allen.sale.soldBy, profitOf(allen)], [H, P, DEMO_PEOPLE.alex, DEMO_PEOPLE.jordan, 23000], 'Josh Allen: bought at Harrisburg by Alex, sold at Philly by Jordan, +$230');
+  const rows = runningByShow(st);
+  eq([rows.map((r) => r.show.id), rows[rows.length - 1].totalAfter], [[H, P], B.total], 'running total: Harrisburg then Philly, ending at the business total');
+  eq([demo.meta.activeShowId, demo.meta.deviceId], [P, 'demo'], 'demo meta: Philly active, device "demo"');
+  ok(demo.events.every((e) => e.seq === null && e.device === 'demo'), 'demo events are local to the demo device');
+  eq(buildDemo().events.map((e) => e.id), demo.events.map((e) => e.id), 'the demo has the same event ids every time');
+});
+
+// =====================================================================================
+// Shows
+// =====================================================================================
+test('Shows: create, rename, delete rules', ['store'], async () => {
+  await freshStore();
+  const A = await store.createShow({ name: '  Spaced Name  ', date: '2026-07-01' });
+  eq([store.showsById.get(A.id).name, store.meta.activeShowId], ['Spaced Name', A.id], 'name trimmed; the new show becomes active');
+  await refused(() => store.createShow({ name: '   ', date: '2026-07-01' }), 'invalid', 'a show with a blank name');
+  await refused(() => store.createShow({ name: 'Bad date', date: '07/01/2026' }), 'invalid', 'a show with a non-ISO date');
+  const n = store.events.length;
+  await store.updateShow(A.id, { name: 'Spaced Name', date: '2026-07-01' });
+  eq(store.events.length, n, 'saving a show unchanged records nothing');
+  await store.updateShow(A.id, { name: 'Renamed', date: '2026-07-02' });
+  eq([store.showsById.get(A.id).name, store.showsById.get(A.id).date], ['Renamed', '2026-07-02'], 'rename and re-date');
+  const cardId = uid();
+  await store.buyCard({ id: cardId, name: 'x', buyShowId: A.id, costCents: 100 });
+  await refused(() => store.deleteShow(A.id), 'in_use', 'deleting a show with a purchase');
+  const B = await store.createShow({ name: 'Sale only', date: '2026-07-03' });
+  await store.sellCard(cardId, { showId: B.id, priceCents: 200 });
+  await refused(() => store.deleteShow(B.id), 'in_use', 'deleting a show with only a sale');
+  const C = await store.createShow({ name: 'Money only', date: '2026-07-03' });
+  await store.addCash({ kind: 'expense', amountCents: 500, account: 'cash', date: '2026-07-03', showId: C.id });
+  await refused(() => store.deleteShow(C.id), 'in_use', 'deleting a show with a money entry');
+  const D = await store.createShow({ name: 'Empty', date: '2026-07-04' });
+  eq(store.meta.activeShowId, D.id, 'the empty show is active');
+  await store.deleteShow(D.id);
+  ok(!store.showsById.has(D.id) && store.showsById.has(store.meta.activeShowId), 'an empty show can be deleted; the active show moves to one that exists', store.meta.activeShowId);
+  const E2 = await store.createShow({ name: 'Emptied', date: '2026-07-05' });
+  const tmp = uid();
+  await store.buyCard({ id: tmp, name: 'mistake', buyShowId: E2.id, costCents: 100 });
+  await store.deleteCard(tmp);
+  await store.deleteShow(E2.id);
+  ok(!store.showsById.has(E2.id), 'a show whose only card was deleted can be deleted');
+  await refused(() => store.deleteShow('no-such-show'), 'missing', 'deleting a show that doesn’t exist');
+  checkBalanced('Shows');
+});
+
+// =====================================================================================
+// 13. Randomized property test
+// =====================================================================================
+test('13. Randomized property test (store API)', ['store', 'ledger', 'events'], async () => {
+  const params = new URLSearchParams(location.search);
+  const seed = Number(params.get('seed')) || 20261209;
+  const N = Number(params.get('ops')) || 400;
+  note(`seed ${seed}, ${N} operations — open tests.html?seed=${seed}${N !== 400 ? '&ops=' + N : ''} to reproduce`);
+  const rnd = mulberry32(seed);
+  const int = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+  const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+  const chance = (p) => rnd() < p;
+  const randDate = () => `2026-${String(int(1, 12)).padStart(2, '0')}-${String(int(1, 28)).padStart(2, '0')}`;
+  const BUY_PAY = ['cash', 'digital', 'owned'];
+
+  await freshStore();
+  // The model: what the ledger should contain, kept independently of the reducer.
+  const M = { shows: new Map(), cards: new Map(), cash: new Map(), trades: new Map(), people: [] };
+  const problems = {};
+  const flag = (key, msg) => { const p = problems[key] || (problems[key] = { count: 0, first: [] }); p.count++; if (p.first.length < 3) p.first.push(msg); };
+  const opCount = {}, okCount = {};
+  let refusedOK = 0, desync = false, lastGap = 0, ran = 0;
+
+  const inUseM = (id) => [...M.cards.values()].some((c) => c.buyShow === id || (c.sale && c.sale.show === id)) ||
+    [...M.cash.values()].some((e) => e.showId === id) || [...M.trades.values()].some((t) => !t.undone && t.show === id);
+  function oracle() {
+    let cash = 0, digital = 0, inventoryCost = 0, inventoryCount = 0, soldCount = 0, profit = 0, overShort = 0;
+    const drawer = new Map();
+    const add = (acct, cents, showId) => {
+      if (acct === 'cash') { cash += cents; if (showId) drawer.set(showId, (drawer.get(showId) || 0) + cents); } else digital += cents;
+    };
+    for (const c of M.cards.values()) {
+      if (c.payment === 'cash' || c.payment === 'digital') add(c.payment, -c.cost, c.buyShow);
+      if (c.sale) {
+        soldCount++; profit += c.sale.price - c.cost - c.sale.fees - c.sale.ship;
+        if (c.sale.payment === 'cash' || c.sale.payment === 'digital') add(c.sale.payment, c.sale.price - c.sale.fees - c.sale.ship, c.sale.show);
+      } else { inventoryCost += c.cost; inventoryCount++; }
+    }
+    for (const t of M.trades.values()) if (!t.undone && t.cashCents) add(t.payment, -t.cashCents, t.show);
+    for (const e of M.cash.values()) {
+      add(e.account, e.kind === 'in' ? e.amount : -e.amount, e.showId);
+      if (e.kind === 'move') add(e.toAccount, e.amount, e.showId);
+    }
+    const expected = new Map();
+    for (const s of M.shows.values()) {
+      const exp = s.brought === null ? null : s.brought + (drawer.get(s.id) || 0);
+      expected.set(s.id, exp);
+      if (exp !== null && s.counted !== null) { cash += s.counted - exp; overShort += s.counted - exp; }
+    }
+    return { cash, digital, inventoryCost, inventoryCount, soldCount, profit, overShort, drawer, expected };
+  }
+  function soldOnceProblem() {
+    const rej = new Set(store.state.rejected.map((r) => r.event.id));
+    const cnt = new Map(), trades = new Map();
+    const inc = (id, d) => cnt.set(id, (cnt.get(id) || 0) + d);
+    for (const e of orderEvents(store.events)) {
+      if (rej.has(e.id)) continue;
+      if (e.type === 'card.sell') inc(e.data.cardId, 1);
+      else if (e.type === 'card.undoSale') inc(e.data.cardId, -1);
+      else if (e.type === 'trade.make') { trades.set(e.data.trade.id, e.data.trade); for (const g of e.data.trade.gives) inc(g.cardId, 1); }
+      else if (e.type === 'trade.undo') { const t = trades.get(e.data.tradeId); if (t) for (const g of t.gives) inc(g.cardId, -1); }
+      else if (e.type === 'card.delete') cnt.delete(e.data.cardId);
+    }
+    for (const [id, k] of cnt) if (k < 0 || k > 1) return `card ${id.slice(0, 8)} has ${k} live sales`;
+    for (const c of store.state.cards.values()) if ((cnt.get(c.id) || 0) !== (c.sale ? 1 : 0)) return `card ${c.id.slice(0, 8)} sale flag disagrees with its events`;
+    return null;
+  }
+  function check(tag) {
+    const st = store.state, b = businessSummary(st);
+    if (!b.balanced) flag('balanced', `${tag}: total ${b.total} vs from history ${b.fromHistory}`);
+    const gap = b.total - b.fromHistory;
+    if (gap !== lastGap) { flag('gapChange', `${tag}: changed the imbalance by ${gap - lastGap}`); lastGap = gap; }
+    if (b.total !== b.cash + b.digital + b.inventoryCost) flag('identity', tag);
+    if (b.inventoryCount + b.soldCount !== st.cards.size) flag('counts', `${tag}: ${b.inventoryCount} + ${b.soldCount} ≠ ${st.cards.size}`);
+    if (st.rejected.length) flag('rejected', `${tag}: ${st.rejected.map((r) => r.code).join(',')}`);
+    const so = soldOnceProblem(); if (so) flag('soldOnce', `${tag}: ${so}`);
+    const live = stateJSON(st);
+    if (stateJSON(replay(store.events)) !== live) flag('replay', tag);
+    if (stateJSON(replay(JSON.parse(JSON.stringify(store.events.map(stripEv))))) !== live) flag('wire', tag);
+    const o = oracle();
+    for (const k of ['cash', 'digital', 'inventoryCost', 'inventoryCount', 'soldCount', 'profit', 'overShort']) {
+      if (o[k] !== b[k]) { flag('money', `${tag}: ${k} is ${b[k]}, expected ${o[k]}`); break; }
+    }
+    if (st.cards.size !== M.cards.size) flag('cards', `${tag}: ${st.cards.size} cards, expected ${M.cards.size}`);
+    for (const m of M.cards.values()) {
+      const c = st.cards.get(m.id);
+      const got = c && [c.costCents, c.payment, c.buyShowId, c.sale && [c.sale.priceCents, c.sale.feesCents, c.sale.shippingCents, c.sale.payment, c.sale.showId]];
+      const want = [m.cost, m.payment, m.buyShow, m.sale && [m.sale.price, m.sale.fees, m.sale.ship, m.sale.payment, m.sale.show]];
+      if (fmt(got) !== fmt(want)) { flag('cards', `${tag}: card ${m.id.slice(0, 8)} is ${fmt(got)}, expected ${fmt(want)}`); break; }
+    }
+    if (st.shows.size !== M.shows.size) flag('shows', `${tag}: ${st.shows.size} shows, expected ${M.shows.size}`);
+    for (const m of M.shows.values()) {
+      const s = st.shows.get(m.id);
+      if (!s || s.cashBroughtCents !== m.brought || s.countedCents !== m.counted) { flag('shows', `${tag}: show ${m.id.slice(0, 8)}`); break; }
+      if (drawerFor(st, m.id).expected !== o.expected.get(m.id)) { flag('drawer', `${tag}: drawer ${m.id.slice(0, 8)} expected ${drawerFor(st, m.id).expected}, model ${o.expected.get(m.id)}`); break; }
+    }
+    if (st.cash.size !== M.cash.size) flag('cash', `${tag}: ${st.cash.size} entries, expected ${M.cash.size}`);
+    for (const m of M.cash.values()) {
+      const e = st.cash.get(m.id);
+      if (!e || e.amountCents !== m.amount || e.kind !== m.kind || e.account !== m.account || e.showId !== m.showId || (e.toAccount || null) !== (m.toAccount || null)) { flag('cash', `${tag}: entry ${m.id.slice(0, 8)}`); break; }
+    }
+  }
+  async function run(i, op, label, expect, fn, onOk) {
+    // expect: null = must succeed; a code = must be refused with exactly that code.
+    let err = null;
+    try { await fn(); } catch (e) { err = e; }
+    const tag = `#${i} ${label}`;
+    if (err && !(err instanceof LedgerError)) { flag('unexpected', `${tag}: ${errInfo(err)}`); desync = true; return; }
+    if (!err) {
+      if (expect !== null) { flag('unexpected', `${tag}: should have been refused (${expect}) but was saved`); desync = true; return; }
+      okCount[op] = (okCount[op] || 0) + 1;
+      if (onOk) onOk();
+    } else {
+      if (expect === null) { flag('unexpected', `${tag}: refused — ${errInfo(err)}`); desync = true; return; }
+      if (err.code !== expect) { flag('unexpected', `${tag}: refused with '${err.code}' instead of '${expect}'`); desync = true; return; }
+      refusedOK++;
+    }
+  }
+  const OPS = [['createShow', 4], ['addPerson', 1], ['setMe', 1], ['buy', 14], ['sell', 11], ['doubleSell', 1], ['undoSale', 4],
+    ['editCost', 4], ['editSale', 5], ['editBuy', 3], ['deleteCard', 3], ['cash', 8], ['editCash', 3], ['deleteCash', 2],
+    ['setBrought', 3], ['count', 4], ['trade', 6], ['undoTrade', 3], ['deleteShow', 2], ['updateShow', 1]];
+  const totalW = OPS.reduce((s, o) => s + o[1], 0);
+  const chooseOp = () => { let x = rnd() * totalW; for (const [name, w] of OPS) { x -= w; if (x < 0) return name; } return OPS[0][0]; };
+
+  for (let i = 1; i <= N && !desync; i++) {
+    let op = chooseOp();
+    const shows = [...M.shows.values()], cards = [...M.cards.values()];
+    if (!shows.length) op = 'createShow';
+    const person = () => (M.people.length && chance(0.7) ? pick(M.people) : null);
+    opCount[op] = (opCount[op] || 0) + 1;
+    ran = i;
+    let label = op;
+    switch (op) {
+      case 'createShow': {
+        const brought = chance(0.6) ? int(0, 500000) : null, date = randDate();
+        let created = null;
+        await run(i, op, `create show (brought ${brought})`, null, async () => { created = await store.createShow({ name: 'Show ' + i, date, cashBroughtCents: brought }); },
+          () => M.shows.set(created.id, { id: created.id, date, brought, counted: null }));
+        break;
+      }
+      case 'addPerson': { let pid = null; await run(i, op, 'add person', null, async () => { pid = await store.addPerson('Person ' + i); }, () => M.people.push(pid)); break; }
+      case 'setMe': { const p = M.people.length ? pick([...M.people, null]) : null; await run(i, op, 'set me', null, () => store.setMyPerson(p)); break; }
+      case 'buy': {
+        const show = pick(shows), id = uid(), payment = pick(BUY_PAY), cost = int(0, 300000);
+        const roll = rnd();
+        const comp = roll < 0.4 ? {} : roll < 0.7 ? { compSource: 'comp', compCents: int(0, 400000) } : { compSource: 'pct', compPct: int(10, 150) };
+        label = `buy (${payment}, ${cost})`;
+        await run(i, op, label, null, () => store.buyCard({ id, name: 'Card ' + i, buyShowId: show.id, costCents: cost, payment, boughtBy: person(), ...comp }),
+          () => M.cards.set(id, { id, cost, payment, buyShow: show.id, tradeIn: null, sale: null }));
+        break;
+      }
+      case 'sell': {
+        if (!cards.length) break;
+        const c = pick(cards), show = pick(shows);
+        const s = { showId: show.id, priceCents: int(0, 400000), feesCents: chance(0.5) ? int(0, 3000) : 0, shippingCents: chance(0.3) ? int(0, 1500) : 0, payment: pick(['cash', 'digital']), soldBy: person() };
+        label = `sell${c.sale ? ' (already sold)' : ''}`;
+        await run(i, op, label, c.sale ? 'already_sold' : null, () => store.sellCard(c.id, s),
+          () => { c.sale = { price: s.priceCents, fees: s.feesCents, ship: s.shippingCents, payment: s.payment, show: s.showId, trade: null }; });
+        break;
+      }
+      case 'doubleSell': {
+        const unsold = cards.filter((c) => !c.sale);
+        if (!unsold.length) break;
+        const c = pick(unsold), show = pick(shows);
+        const s1 = { showId: show.id, priceCents: int(0, 400000), payment: 'cash' };
+        const res = await Promise.allSettled([store.sellCard(c.id, s1), store.sellCard(c.id, { ...s1, priceCents: s1.priceCents + 1 })]);
+        if (res[0].status !== 'fulfilled' || res[1].status !== 'rejected' || !(res[1].reason instanceof AlreadySoldError)) {
+          flag('unexpected', `#${i} double sell: ${res.map((r) => r.status).join('/')}`); desync = true; break;
+        }
+        okCount[op] = (okCount[op] || 0) + 1;
+        c.sale = { price: s1.priceCents, fees: 0, ship: 0, payment: 'cash', show: show.id, trade: null };
+        label = 'double sell';
+        break;
+      }
+      case 'undoSale': {
+        const sold = cards.filter((c) => c.sale);
+        if (!sold.length) break;
+        const c = pick(sold);
+        label = `undo sale${c.sale.trade ? ' (trade)' : ''}`;
+        await run(i, op, label, c.sale.trade ? 'in_trade' : null, () => store.undoSale(c.id), () => { c.sale = null; });
+        break;
+      }
+      case 'editCost': {
+        if (!cards.length) break;
+        const c = pick(cards), cost = int(0, 300000);
+        const locked = !!c.tradeIn && cost !== c.cost;
+        label = `correct cost ${c.cost} → ${cost}${c.tradeIn ? ' (traded-in card)' : ''}`;
+        await run(i, op, label, locked ? 'in_trade' : null, () => store.editCard(c.id, { costCents: cost }), () => { c.cost = cost; });
+        break;
+      }
+      case 'editSale': {
+        const sold = cards.filter((c) => c.sale);
+        if (!sold.length) break;
+        const c = pick(sold), ch = {};
+        if (chance(0.6)) ch.priceCents = int(0, 400000);
+        if (chance(0.3)) ch.feesCents = int(0, 3000);
+        if (chance(0.2)) ch.shippingCents = int(0, 1500);
+        if (chance(0.25)) ch.showId = pick(shows).id;
+        if (chance(0.25)) ch.payment = pick(['cash', 'digital']);
+        if (chance(0.2)) ch.soldBy = person();
+        label = `correct sale ${fmt(ch)}${c.sale.trade ? ' (trade sale: ignored)' : ''}`;
+        await run(i, op, label, null, () => store.editCard(c.id, { sale: ch }), () => {
+          if (c.sale.trade) return;
+          if (ch.priceCents !== undefined) c.sale.price = ch.priceCents;
+          if (ch.feesCents !== undefined) c.sale.fees = ch.feesCents;
+          if (ch.shippingCents !== undefined) c.sale.ship = ch.shippingCents;
+          if (ch.showId !== undefined) c.sale.show = ch.showId;
+          if (ch.payment !== undefined) c.sale.payment = ch.payment;
+        });
+        break;
+      }
+      case 'editBuy': {
+        if (!cards.length) break;
+        const c = pick(cards), ch = {}, roll = rnd();
+        if (roll < 0.4) ch.buyShowId = pick(shows).id; else if (roll < 0.8) ch.payment = pick(BUY_PAY); else ch.boughtBy = person();
+        const locked = !!c.tradeIn && ch.buyShowId !== undefined && ch.buyShowId !== c.buyShow;
+        label = `correct purchase ${fmt(ch)}${c.tradeIn ? ' (traded-in card)' : ''}`;
+        await run(i, op, label, locked ? 'in_trade' : null, () => store.editCard(c.id, ch), () => {
+          if (ch.buyShowId !== undefined) c.buyShow = ch.buyShowId;
+          if (ch.payment !== undefined && !c.tradeIn) c.payment = ch.payment;
+        });
+        break;
+      }
+      case 'deleteCard': {
+        const cand = cards.filter((c) => !c.sale || c.sale.trade || c.tradeIn);
+        if (!cand.length) break;
+        const c = pick(cand), inTrade = !!(c.tradeIn || (c.sale && c.sale.trade));
+        label = `delete card${inTrade ? ' (in a trade)' : ''}`;
+        await run(i, op, label, inTrade ? 'in_trade' : null, () => store.deleteCard(c.id), () => M.cards.delete(c.id));
+        break;
+      }
+      case 'cash': {
+        const kind = pick(['in', 'in', 'out', 'expense', 'expense', 'move']), account = pick(['cash', 'digital']);
+        const entry = { kind, amountCents: int(1, 500000), account, date: randDate(), note: 'n' + i, personId: person(), showId: chance(0.5) ? pick(shows).id : null };
+        if (kind === 'move') entry.toAccount = account === 'cash' ? 'digital' : 'cash';
+        let res = null;
+        label = `money ${kind} (${account})`;
+        await run(i, op, label, null, async () => { res = await store.addCash(entry); },
+          () => M.cash.set(res.id, { id: res.id, kind, amount: entry.amountCents, account, toAccount: entry.toAccount || null, showId: entry.showId }));
+        break;
+      }
+      case 'editCash': {
+        const all = [...M.cash.values()];
+        if (!all.length) break;
+        const e = pick(all), patch = { amountCents: int(1, 500000) };
+        if (chance(0.3)) patch.showId = chance(0.3) ? null : pick(shows).id;
+        if (chance(0.2)) { patch.account = e.account === 'cash' ? 'digital' : 'cash'; if (e.kind === 'move') patch.toAccount = e.account; }
+        label = `edit money entry ${fmt(patch)}`;
+        await run(i, op, label, null, () => store.editCash(e.id, patch), () => {
+          e.amount = patch.amountCents;
+          if ('showId' in patch) e.showId = patch.showId;
+          if (patch.account) { if (e.kind === 'move') e.toAccount = patch.toAccount; e.account = patch.account; }
+        });
+        break;
+      }
+      case 'deleteCash': {
+        const all = [...M.cash.values()];
+        if (!all.length) break;
+        const e = pick(all);
+        await run(i, op, 'delete money entry', null, () => store.deleteCash(e.id), () => M.cash.delete(e.id));
+        break;
+      }
+      case 'setBrought': {
+        const s = pick(shows), v = chance(0.2) ? null : int(0, 500000);
+        label = `cash brought ${v}`;
+        await run(i, op, label, null, () => store.setShowCash(s.id, v), () => { s.brought = v; if (v === null) s.counted = null; });
+        break;
+      }
+      case 'count': {
+        const s = pick(shows);
+        if (chance(0.15)) { label = 'clear count'; await run(i, op, label, null, () => store.countDrawer(s.id, null), () => { s.counted = null; }); break; }
+        const exp = s.brought === null ? 0 : s.brought + (oracle().drawer.get(s.id) || 0);
+        const counted = Math.max(0, exp + (chance(0.4) ? 0 : int(-3000, 3000)));
+        label = `count drawer ${counted}${s.brought === null ? ' (no cash brought)' : ''}`;
+        await run(i, op, label, s.brought === null ? 'no_start' : null, () => store.countDrawer(s.id, counted), () => { s.counted = counted; });
+        break;
+      }
+      case 'trade': {
+        const unsold = cards.filter((c) => !c.sale);
+        if (!unsold.length) break;
+        const pool = [...unsold], gives = [], gets = [];
+        for (let k = Math.min(pool.length, int(1, 2)); k > 0; k--) { const idx = Math.floor(rnd() * pool.length); gives.push({ cardId: pool[idx].id, valueCents: int(0, 300000) }); pool.splice(idx, 1); }
+        for (let k = int(1, 2); k > 0; k--) gets.push({ draft: { id: uid(), name: `Traded-in ${i}.${k}` }, valueCents: int(0, 300000) });
+        const show = pick(shows), tid = uid(), payment = pick(['cash', 'digital']), by = person();
+        label = `trade ${gives.length}→${gets.length} (${payment})`;
+        await run(i, op, label, null, () => store.makeTrade({ id: tid, showId: show.id, payment, by, note: '', gives, gets }), () => {
+          const cashCents = gets.reduce((s, g) => s + g.valueCents, 0) - gives.reduce((s, g) => s + g.valueCents, 0);
+          M.trades.set(tid, { id: tid, show: show.id, cashCents, payment, gives: gives.map((g) => g.cardId), gets: gets.map((g) => g.draft.id), undone: false });
+          for (const g of gives) M.cards.get(g.cardId).sale = { price: g.valueCents, fees: 0, ship: 0, payment: 'trade', show: show.id, trade: tid };
+          for (const g of gets) M.cards.set(g.draft.id, { id: g.draft.id, cost: g.valueCents, payment: 'trade', buyShow: show.id, tradeIn: tid, sale: null });
+        });
+        break;
+      }
+      case 'undoTrade': {
+        const live = [...M.trades.values()].filter((t) => !t.undone);
+        if (!live.length) break;
+        const t = pick(live), blocked = t.gets.some((id) => M.cards.get(id) && M.cards.get(id).sale);
+        label = `undo trade${blocked ? ' (a received card was sold)' : ''}`;
+        await run(i, op, label, blocked ? 'changed' : null, () => store.undoTrade(t.id), () => {
+          t.undone = true;
+          for (const id of t.gets) M.cards.delete(id);
+          for (const id of t.gives) M.cards.get(id).sale = null;
+        });
+        break;
+      }
+      case 'deleteShow': {
+        const s = pick(shows), used = inUseM(s.id);
+        label = `delete show${used ? ' (in use)' : ''}`;
+        await run(i, op, label, used ? 'in_use' : null, () => store.deleteShow(s.id), () => M.shows.delete(s.id));
+        break;
+      }
+      case 'updateShow': {
+        const s = pick(shows), date = randDate();
+        await run(i, op, 'rename show', null, () => store.updateShow(s.id, { name: 'Renamed ' + i, date }), () => { s.date = date; });
+        break;
+      }
+    }
+    check(`#${i} ${label}`);
+    if (i === Math.floor(N / 2)) {
+      const before = stateJSON(store.state);
+      await reopen();
+      if (stateJSON(store.state) !== before) flag('reopen', `#${i}: state changed after reopening mid-run`);
+    }
+  }
+  note(`ran ${ran} operations (${Object.entries(opCount).map(([k, v]) => `${k} ${v}/${okCount[k] || 0} saved`).join(', ')}); ${refusedOK} correctly refused; ${store.events.length} events, ${store.state.cards.size} cards, ${store.state.trades.size} trades`);
+  const INV = {
+    unexpected: 'every operation was saved or refused exactly as the rules say',
+    balanced: 'books balanced after every operation',
+    gapChange: 'no operation changed total − fromHistory',
+    identity: 'total = cash + digital + inventory after every operation',
+    counts: 'inventoryCount + soldCount = number of cards after every operation',
+    soldOnce: 'every card sold at most once (by its events)',
+    replay: 'replay(store.events) equals store.state after every operation',
+    wire: 'replay of a JSON round-trip of the events (sync wire) equals store.state after every operation',
+    rejected: 'no local action ever produced a rejected event',
+    money: 'cash, digital, inventory, profit, over/short match an independent model after every operation',
+    cards: 'every card matches the model (cost, payment, show, sale)',
+    shows: 'every show matches the model (cash brought, count)',
+    drawer: 'every drawer’s expected cash matches the model',
+    cash: 'every money entry matches the model',
+    reopen: 'state survives a reopen mid-run',
+  };
+  for (const [k, msg] of Object.entries(INV)) { const p = problems[k]; ok(!p, msg, p ? `${p.count} violation(s); first: ${p.first.join(' | ')}` : undefined); }
+  ok(ran === N, `all ${N} operations ran`, ran);
+  ok(OPS.every(([k]) => (okCount[k] || 0) > 0), 'every kind of operation succeeded at least once', OPS.map(([k]) => [k, okCount[k] || 0]).filter((x) => !x[1]));
+  ok(refusedOK > 0, 'some operations were correctly refused', refusedOK);
+
+  const rows = runningByShow(store.state), B = bs();
+  ok(rows.every((r, k) => k === 0 || rows[k - 1].show.date <= r.show.date), 'running total rows are oldest → newest');
+  if (rows.length) {
+    const last = rows[rows.length - 1];
+    const late = [...store.state.cash.values()].filter((e) => !e.showId && e.date > last.show.date)
+      .reduce((s, e) => s + (e.kind === 'in' ? e.amountCents : e.kind === 'move' ? 0 : -e.amountCents), 0);
+    eq([last.totalAfter, last.profitSoFar], [B.total - late, B.profit], 'last running-total row = business total (minus untagged entries dated after the last show) and profit');
+  }
+  const before = stateJSON(store.state), money = JSON.stringify(B), nEv = store.events.length;
+  await reopen();
+  eq([stateJSON(store.state) === before, JSON.stringify(bs()) === money, store.events.length], [true, true, nEv], 'after reopening: identical state, totals and events');
+});
+
+// =====================================================================================
+// Run
+// =====================================================================================
+for (const s of SECTIONS) {
+  section(s.name);
+  const missing = s.needs.filter((m) => !mods[m]);
+  if (missing.length) { ok(false, `skipped: ${missing.map((m) => MODULES[m]).join(', ')} failed to load`, String(loadErr[missing[0]])); continue; }
+  try { await s.fn(); } catch (e) { ok(false, 'section threw: ' + String(e && e.stack || e)); }
+}
+try {
+  if (store && store.ledger) { store.ledger.close(); if (store.channel) { store.channel.close(); store.channel = null; } await deleteDatabase('test'); }
+} catch (e) { section('Cleanup'); ok(false, 'cleanup failed: ' + String(e)); }
+document.getElementById('summary').innerHTML = fail ? `<span class="fail">${fail} failed</span>, ${pass} passed` : `<span class="pass">All ${pass} tests passed</span>`;
+document.title = (fail ? 'FAIL ' : 'PASS ') + document.title;
+window.__testResult = { pass, fail };
+</script>
+</body>
+</html>
