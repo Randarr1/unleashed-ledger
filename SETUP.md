@@ -1,5 +1,18 @@
 # Unleashed Show Ledger: setup
 
+## Your live setup (done December 2026)
+
+- **The app:** https://randarr1.github.io/unleashed-ledger/
+- **Hosting:** GitHub Pages, from the repository `Randarr1/unleashed-ledger` (branch `main`)
+- **Sync database:** Supabase project `unleashed-ledger`, organization "Unleashed Sports Cards", Free plan, East US (Ohio). `setup.sql` has been run.
+- **Built in:** the project URL and publishable key are in `js/config.js`, so partners only need the shop's join code.
+
+What's left is on the phones: install the app (step 2 below), then on **your** phone choose **Menu → Sync between phones → Set up sync for the shop → Create shop ledger** (step 3b), and add your partners (step 3c).
+
+The rest of this guide explains how everything was set up, in case you ever need to redo it.
+
+---
+
 You do these steps once. After that, partners only open the app and log deals.
 
 1. Put the app online (about 5 minutes)
@@ -102,7 +115,7 @@ If you forget step 1, the app notices when a drawer holds more cash than the sho
 
 After changing any file:
 
-1. Bump `VERSION` at the top of `sw.js`, for example `show-ledger-v5` → `show-ledger-v6`.
+1. Bump `VERSION` at the top of `sw.js`, for example `show-ledger-v6` → `show-ledger-v7`.
 2. Upload the folder again. On Netlify: open your site → **Deploys** → drag the folder onto the page.
 
 Phones download the update in the background and show **"App updated — Reload"**. The app never reloads itself in the middle of a deal.

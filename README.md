@@ -46,7 +46,7 @@ python serve.py
 - **The tests:** http://localhost:8742/tests.html. They use a separate test database.
 - **Sync without a real Supabase project:** `tools/mock_supabase.py` runs the real `supabase/setup.sql` on a local Postgres, at http://127.0.0.1:8743.
 
-**Updating:** after you change any file, bump `VERSION` in `sw.js` (for example `show-ledger-v5` → `show-ledger-v6`) and upload again. Phones download the new version in the background and show "App updated — Reload". The app never reloads itself in the middle of a deal.
+**Updating:** after you change any file, bump `VERSION` in `sw.js` (for example `show-ledger-v6` → `show-ledger-v7`) and upload again. Phones download the new version in the background and show "App updated — Reload". The app never reloads itself in the middle of a deal.
 
 ## Files
 

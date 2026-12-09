@@ -6,7 +6,7 @@
 // background, then the app shows "Show Ledger updated — Reload" (it never reloads
 // itself in the middle of a deal).
 
-const VERSION = 'show-ledger-v5';
+const VERSION = 'show-ledger-v6';
 const RUNTIME = 'show-ledger-runtime'; // fonts + hotlinked reference images; survives app updates
 const SHELL = [
   './',

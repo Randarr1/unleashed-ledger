@@ -7,8 +7,8 @@
 // Leave them empty to type them into the app instead (Menu → Sync).
 
 export const SYNC_DEFAULTS = {
-  url: '',
-  key: '',
+  url: 'https://aaxxrlvpvdqvkltmtbeq.supabase.co',
+  key: 'sb_publishable_26NDIbio2ceQgx5k1JzZfw_Yuo9PS5-',
 };
 
 export const SHOP = {
